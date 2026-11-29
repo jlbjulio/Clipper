@@ -124,10 +124,12 @@ impl Converter {
     ) -> Result<(), String> {
         let Some((device, ctx)) = self.video.clone() else {
             let dst = &self.slots[slot];
-            if picture.0 > self.size.0 || picture.1 > self.size.1 {
+            if picture != self.size {
                 let src = staging_copy(&self.gpu, src).map_err(|e| e.to_string())?;
-                let (pixels, width, _) = read_back(&self.gpu, &src).map_err(|e| e.to_string())?;
-                shrink_bgra(&pixels, width, picture, self.size, &mut self.scaled);
+                let (pixels, width, height) =
+                    read_back(&self.gpu, &src).map_err(|e| e.to_string())?;
+                let picture = (picture.0.min(width), picture.1.min(height));
+                fit_bgra(&pixels, width, picture, self.size, &mut self.scaled);
                 unsafe {
                     self.gpu.ctx.UpdateSubresource(
                         dst,
@@ -269,15 +271,19 @@ impl Converter {
     }
 }
 
-/// The software renderer lacks a video processor. Fit an oversized picture before encoding it.
-fn shrink_bgra(src: &[u8], width: u32, picture: (u32, u32), size: (u32, u32), out: &mut Vec<u8>) {
+/// The software renderer lacks a video processor. Fit a resized picture into the canvas with
+/// black bars so reused slot pixels never show around a smaller window.
+fn fit_bgra(src: &[u8], width: u32, picture: (u32, u32), size: (u32, u32), out: &mut Vec<u8>) {
+    out.clear();
+    out.resize((size.0 * size.1 * 4) as usize, 0);
+    if picture.0 == 0 || picture.1 == 0 {
+        return;
+    }
     let rect = fit(picture, size);
     let (w, h) = (
         (rect.right - rect.left) as u32,
         (rect.bottom - rect.top) as u32,
     );
-    out.clear();
-    out.resize((size.0 * size.1 * 4) as usize, 0);
     for y in 0..h {
         for x in 0..w {
             let from = ((y * picture.1 / h * width + x * picture.0 / w) * 4) as usize;
@@ -376,5 +382,19 @@ mod tests {
         let (y, (cb, cr)) = (y_at(2), uv_at(2));
         assert!((62..=64).contains(&y) && (101..=103).contains(&cb) && (239..=241).contains(&cr));
         assert_eq!(uv_at(3), (128, 128));
+    }
+
+    #[test]
+    fn software_fit_clears_bars_and_centers_smaller_picture() {
+        // Smaller 4:3 window (8x6) fitted into a 16:9 canvas (16x8) after a bright desktop frame.
+        let src = vec![0xAAu8; 8 * 6 * 4];
+        let mut out = vec![0xFFu8; 16 * 8 * 4];
+        fit_bgra(&src, 8, (8, 6), (16, 8), &mut out);
+        let px = |x: usize, y: usize| &out[(y * 16 + x) * 4..][..4];
+        // Left and right letterbox bars must be black (no stale desktop 0xFF pixels).
+        assert_eq!(px(0, 0), &[0, 0, 0, 0]);
+        assert_eq!(px(15, 7), &[0, 0, 0, 0]);
+        // Center contains the scaled picture.
+        assert_eq!(px(8, 4), &[0xAA, 0xAA, 0xAA, 0xAA]);
     }
 }

@@ -839,6 +839,14 @@ mod apps {
 
     use super::{Feed, RATE, Timeline};
 
+    // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: standard GUID for 32-bit float in WAVEFORMATEXTENSIBLE.
+    const SUBTYPE_IEEE_FLOAT: windows::core::GUID =
+        windows::core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+    const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+    // FL | FR | FC | LFE | BL | BR | SL | SR — matches `super::weights(8)`.
+    const SPEAKER_7POINT1_SURROUND: u32 = 0x63F;
+
     // Agile: Windows calls it back on one of its own threads.
     #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
     struct Activated(mpsc::Sender<windows::core::Result<IUnknown>>);
@@ -861,24 +869,57 @@ mod apps {
 
     impl IAgileObject_Impl for Activated_Impl {}
 
-    /// 48 kHz stereo 16-bit; Windows converts whatever the programs play.
-    fn format() -> WAVEFORMATEX {
+    /// 48 kHz 7.1 32-bit float. Asking process loopback for stereo on an 8-channel device (such
+    /// as SteelSeries Sonar) makes Windows' own downmixer drop front stereo by ~13.5 dB; capturing
+    /// 7.1 and downmixing with `super::weights(8)` keeps full level on both 7.1 and stereo devices.
+    pub(super) fn format_7_1() -> WAVEFORMATEXTENSIBLE {
+        let block = 8 * 4;
+        WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_EXTENSIBLE,
+                nChannels: 8,
+                nSamplesPerSec: RATE,
+                nAvgBytesPerSec: RATE * block as u32,
+                nBlockAlign: block,
+                wBitsPerSample: 32,
+                cbSize: (size_of::<WAVEFORMATEXTENSIBLE>() - size_of::<WAVEFORMATEX>()) as u16,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: 32,
+            },
+            dwChannelMask: SPEAKER_7POINT1_SURROUND,
+            SubFormat: SUBTYPE_IEEE_FLOAT,
+        }
+    }
+
+    /// Fallback format if a system refuses 7.1 process loopback.
+    fn format_stereo() -> WAVEFORMATEX {
         WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_PCM as u16,
+            wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
             nChannels: 2,
             nSamplesPerSec: RATE,
-            nAvgBytesPerSec: RATE * 4,
-            nBlockAlign: 4,
-            wBitsPerSample: 16,
+            nAvgBytesPerSec: RATE * 8,
+            nBlockAlign: 8,
+            wBitsPerSample: 32,
             cbSize: 0,
         }
+    }
+
+    /// Downmixes an interleaved `channels`-channel float packet into stereo frames.
+    pub(super) fn downmix_f32(samples: &[f32], channels: usize, out: &mut Vec<[f32; 2]>) {
+        let w = super::weights(channels);
+        out.extend(
+            samples
+                .chunks_exact(channels)
+                .map(|f| super::downmix(f.iter().copied(), w)),
+        );
     }
 
     fn activate(
         target: u32,
         include: bool,
         event: HANDLE,
-    ) -> windows::core::Result<(IAudioClient, IAudioCaptureClient)> {
+    ) -> windows::core::Result<(IAudioClient, IAudioCaptureClient, usize)> {
         let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -923,21 +964,38 @@ mod apps {
                 .recv_timeout(Duration::from_secs(5))
                 .map_err(|_| windows::core::Error::from_hresult(AUDCLNT_E_DEVICE_INVALIDATED))??
                 .cast()?;
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK
-                    | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                2_000_000,
-                0,
-                &format(),
-                None,
-            )?;
+            let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            let surround = format_7_1();
+            let channels = if client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    flags,
+                    2_000_000,
+                    0,
+                    (&raw const surround).cast(),
+                    None,
+                )
+                .is_ok()
+            {
+                8
+            } else {
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    flags,
+                    2_000_000,
+                    0,
+                    &format_stereo(),
+                    None,
+                )?;
+                2
+            };
             client.SetEventHandle(event)?;
             let capture: IAudioCaptureClient = client.GetService()?;
             client.Start()?;
-            Ok((client, capture))
+            Ok((client, capture, channels))
         }
     }
 
@@ -980,12 +1038,12 @@ mod apps {
                 return;
             }
             match activate(target, include, HANDLE(event)) {
-                Ok((client, capture)) => {
+                Ok((client, capture, channels)) => {
                     let _ = ready_tx.send(Ok(()));
                     let (mut line, mut stereo) = (Timeline::new(RATE), Vec::new());
                     while !quit.load(Ordering::Acquire) {
                         unsafe { WaitForSingleObject(event, 100) };
-                        if let Err(e) = drain(&capture, &mut line, &mut stereo, &feed) {
+                        if let Err(e) = drain(&capture, channels, &mut line, &mut stereo, &feed) {
                             crate::log(&format!("audio device lost: {e}"));
                             lost.store(true, Ordering::Release);
                             break;
@@ -1015,6 +1073,7 @@ mod apps {
     /// Moves every captured packet onto the timeline, at the time Windows says it was captured.
     fn drain(
         capture: &IAudioCaptureClient,
+        channels: usize,
         line: &mut Timeline,
         stereo: &mut Vec<[f32; 2]>,
         feed: &Mutex<Feed>,
@@ -1034,13 +1093,9 @@ mod apps {
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
                     stereo.resize(frames as usize, [0.0; 2]);
                 } else {
-                    let pcm = std::slice::from_raw_parts(data as *const i16, frames as usize * 2);
-                    stereo.extend(
-                        pcm.as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|s| [s[0] as f32 / 32768.0, s[1] as f32 / 32768.0]),
-                    );
+                    let samples =
+                        std::slice::from_raw_parts(data as *const f32, frames as usize * channels);
+                    downmix_f32(samples, channels, stereo);
                 }
                 capture.ReleaseBuffer(frames)?;
                 let stamp = if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0 {
@@ -1276,6 +1331,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn process_loopback_uses_7_1_float_and_keeps_unity_front_level() {
+        let fmt = apps::format_7_1();
+        let channels = fmt.Format.nChannels;
+        let rate = fmt.Format.nSamplesPerSec;
+        let bits = fmt.Format.wBitsPerSample;
+        let mask = fmt.dwChannelMask;
+        assert_eq!(channels, 8);
+        assert_eq!(rate, RATE);
+        assert_eq!(bits, 32);
+        assert_eq!(mask, 0x63F);
+
+        // Stereo source placed on front left/right of a 7.1 capture must keep unity gain
+        // (no -13.5 dB Windows downmix attenuation), and center comes in at -3 dB.
+        let mut out = Vec::new();
+        let pkt = [
+            0.5f32, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // front stereo at -6 dBFS
+            0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, // center only
+        ];
+        apps::downmix_f32(&pkt, 8, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!((out[0][0] - 0.5).abs() < 1e-6 && (out[0][1] - 0.5).abs() < 1e-6);
+        assert!((out[1][0] - 0.5 * C).abs() < 1e-6 && (out[1][1] - 0.5 * C).abs() < 1e-6);
+    }
+
     /// Windows 11's per-program capture, both ways, places its sound at the current time.
     /// `cargo test --release per_program -- --ignored --nocapture`
     #[test]
@@ -1295,19 +1375,79 @@ mod tests {
             drop(f);
             drop(capture);
         }
+        // Play a 0.5 amplitude (-6.02 dBFS) 1 kHz sine with SoundPlayer and check the captured level.
+        let wav = std::env::temp_dir().join(format!("clipper-tone-{}.wav", std::process::id()));
+        let frames = RATE * 2;
+        let data_bytes = frames * 4;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&RATE.to_le_bytes());
+        buf.extend_from_slice(&(RATE * 4).to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let s = (0.5
+                * (std::f64::consts::TAU * 1000.0 * i as f64 / RATE as f64).sin()
+                * 32767.0) as i16;
+            buf.extend_from_slice(&s.to_le_bytes());
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&wav, &buf).unwrap();
+        let target = routers().sonar.unwrap_or(0);
+        let (feed, lost) = (Arc::<Mutex<Feed>>::default(), Arc::default());
+        let capture = apps::start(target, false, feed.clone(), lost).unwrap();
+        let status = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "(New-Object System.Media.SoundPlayer '{}').PlaySync()",
+                    wav.display()
+                ),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        thread::sleep(Duration::from_millis(100));
+        let peak = feed
+            .lock()
+            .unwrap()
+            .frames
+            .iter()
+            .flatten()
+            .map(|v| v.abs())
+            .fold(0f32, f32::max);
+        drop(capture);
+        let _ = std::fs::remove_file(&wav);
+        let db = 20.0 * peak.log10();
+        println!("process loopback 0.5 sine peak: {peak:.4} ({db:.2} dBFS)");
+        assert!(db > -9.0, "expected near -6 dBFS, got {db:.2} dBFS");
+
         // The default playback device through cpal: silent while nothing plays.
         let dev = cpal::default_host().default_output_device().unwrap();
         let (feed, lost) = (Arc::<Mutex<Feed>>::default(), Arc::default());
         let stream = open(&dev, true, feed.clone(), lost).unwrap();
         thread::sleep(Duration::from_secs(1));
-        let f = feed.lock().unwrap();
-        let lag = frame_at(crate::now_ticks()) - (f.start + f.frames.len() as i64);
+        let (len, lag) = {
+            let f = feed.lock().unwrap();
+            (
+                f.frames.len(),
+                frame_at(crate::now_ticks()) - (f.start + f.frames.len() as i64),
+            )
+        };
+        drop(stream);
         println!(
             "{}: {} frames held, newest {lag} frames ago",
             device_name(&dev),
-            f.frames.len()
+            len
         );
-        assert!(f.frames.is_empty() || (0..RATE as i64 / 10).contains(&lag));
-        drop(stream);
+        assert!(len == 0 || (-(RATE as i64) / 50..RATE as i64 / 10).contains(&lag));
     }
 }

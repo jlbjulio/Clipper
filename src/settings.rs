@@ -305,6 +305,14 @@ fn size_label(bytes: f64) -> String {
     }
 }
 
+fn disk_estimate(tx: &Text, bitrate: u32, clip_secs: u32) -> String {
+    let clip = bitrate as f64 * clip_secs as f64 / 8.0;
+    let buffer = crate::recorder::capacity(bitrate, clip_secs) as f64;
+    tx.disk_estimate
+        .replace("{size}", &size_label(clip))
+        .replace("{buffer}", &size_label(buffer))
+}
+
 /// A program's rows in the games lists: its name, and `prefix · folder` below.
 fn program_label(exe: &Path, prefix: Option<&str>) -> (String, String) {
     let name = exe
@@ -688,8 +696,7 @@ impl Settings {
             } else {
                 preset(self.edit.quality, self.edit.fps)
             };
-            let bytes = bitrate as f64 * self.edit.clip_secs as f64 / 8.0;
-            let estimate = tx.disk_estimate.replace("{size}", &size_label(bytes));
+            let estimate = disk_estimate(tx, bitrate, self.edit.clip_secs);
             row(ui, tx.clip_length, Some(&estimate), p, true, |ui| {
                 // A length set in config.ini that is not in the list stays selectable.
                 let saved =
@@ -1506,4 +1513,30 @@ pub fn run() {
             checking: None,
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_estimate_matches_ring_capacity() {
+        let tx = crate::text::t();
+        // 15 s at 8 Mbps: ~15 MB per clip, but ring reserves at least 64 MiB (~67 MB).
+        let short = disk_estimate(tx, 8_000_000, 15);
+        assert!(short.contains("15 MB"), "{short}");
+        assert!(
+            short.contains(&size_label(crate::recorder::capacity(8_000_000, 15) as f64)),
+            "{short}"
+        );
+        // 600 s at 15 Mbps: ~1.1 GB per clip, ring reserves ~1.9 GB.
+        let long = disk_estimate(tx, 15_000_000, 600);
+        assert!(long.contains("1.1 GB"), "{long}");
+        assert!(
+            long.contains(&size_label(
+                crate::recorder::capacity(15_000_000, 600) as f64
+            )),
+            "{long}"
+        );
+    }
 }

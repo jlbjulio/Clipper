@@ -170,6 +170,10 @@ struct Shared {
     video_mark: AtomicI64,
     /// Encoder threads still running (a stopped one drains its last packets).
     threads: AtomicUsize,
+    /// Queued or in-flight clip saves; shrinking the ring waits until this reaches zero.
+    pending_saves: AtomicUsize,
+    /// A smaller ring size or shorter history was requested while a save was pending.
+    needs_resize: AtomicBool,
 }
 
 impl Shared {
@@ -177,21 +181,38 @@ impl Shared {
         (self.clip_secs.load(Ordering::Acquire) as i64 + 2) * TICKS
     }
 
-    /// Opens the ring, or resizes it for the current clip length and bitrate.
+    fn current_run(&self) -> u64 {
+        self.ring
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(1, Ring::current_run)
+    }
+
+    /// Opens the ring, or resizes it for the current clip length and bitrate. Shrinking is
+    /// deferred while any save is still pending so queued clips keep their history and bytes.
     fn prepare_ring(&self) -> std::io::Result<()> {
         let mut size = capacity(
             self.bitrate.load(Ordering::Acquire),
             self.clip_secs.load(Ordering::Acquire),
         );
+        let keep = self.keep();
+        let saving = self.pending_saves.load(Ordering::Acquire) > 0;
         let mut ring = self.ring.lock().unwrap();
+        if let Some(r) = ring.as_ref()
+            && saving
+            && (size < r.capacity() || keep < r.keep())
+        {
+            self.needs_resize.store(true, Ordering::Release);
+            size = size.max(r.capacity());
+        }
         loop {
             let result = match ring.as_mut() {
                 Some(r) => r.reserve(size),
                 None => {
                     // Disk Cleanup can empty %TEMP% while Clipper runs.
                     let _ = fs::create_dir_all(&self.dir);
-                    Ring::create(&self.dir.join("replay.ring"), size, self.keep())
-                        .map(|r| *ring = Some(r))
+                    Ring::create(&self.dir.join("replay.ring"), size, keep).map(|r| *ring = Some(r))
                 }
             };
             match result {
@@ -204,8 +225,12 @@ impl Shared {
                 Err(e) => return Err(e),
             }
         }
-        let keep = self.keep();
-        ring.as_mut().unwrap().set_keep(keep);
+        let r = ring.as_mut().unwrap();
+        let effective_keep = if saving { keep.max(r.keep()) } else { keep };
+        r.set_keep(effective_keep);
+        if !saving {
+            self.needs_resize.store(false, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -233,6 +258,14 @@ impl Shared {
 
     fn session(&self, codec: Codec) -> Option<u32> {
         self.ring.lock().unwrap().as_mut().map(|r| r.session(codec))
+    }
+
+    fn session_in_run(&self, codec: Codec, run: u64) -> Option<u32> {
+        self.ring
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(|r| r.session_in_run(codec, run))
     }
 
     /// Muxes `[from, end)` from the ring into `out`.
@@ -272,7 +305,7 @@ const MIN_RING: u64 = 64 << 20;
 
 /// Bytes the ring needs for `clip_secs` at `bitrate`: the peak rate plus sound, the keyframe
 /// interval before the clip, and a quarter more for scenes busier than the average.
-fn capacity(bitrate: u32, clip_secs: u32) -> u64 {
+pub fn capacity(bitrate: u32, clip_secs: u32) -> u64 {
     let per_sec = (bitrate as u64 / 3 * 4 + 160_000) / 8;
     (per_sec * (clip_secs as u64 + 4) * 5 / 4 + (16 << 20)).max(MIN_RING)
 }
@@ -322,6 +355,8 @@ impl Recorder {
             audio_mark: AtomicI64::new(i64::MIN),
             video_mark: AtomicI64::new(i64::MIN),
             threads: AtomicUsize::new(0),
+            pending_saves: AtomicUsize::new(0),
+            needs_resize: AtomicBool::new(false),
         });
         let saver = shared.clone();
         thread::spawn(move || save_jobs(rx, &saver, on_saved));
@@ -343,16 +378,23 @@ impl Recorder {
         if canvas.is_some() {
             *self.canvas.lock().unwrap() = canvas;
         }
-        self.running.store(true, Ordering::Release);
+        if !self.running.swap(true, Ordering::AcqRel)
+            && let Some(r) = self.shared.ring.lock().unwrap().as_mut()
+        {
+            r.resume();
+        }
     }
 
     /// Stops recording (pause, sleep, or nothing to record); the recorded history stays
     /// available for a clip. The encoders finish their last packets in the background.
     pub fn stop(&self) {
-        self.running.store(false, Ordering::Release);
+        let was_running = self.running.swap(false, Ordering::AcqRel);
         self.end_video();
         if let Some(a) = self.audio.lock().unwrap().take() {
             self.end_audio(a);
+        }
+        if was_running && let Some(r) = self.shared.ring.lock().unwrap().as_mut() {
+            r.stop((self.shared.clock)());
         }
     }
 
@@ -400,11 +442,18 @@ impl Recorder {
     /// Saves the `clip_secs` seconds (the setting at this moment) ending at `end` to `out`.
     pub fn save(&self, end: i64, out: PathBuf) {
         let secs = self.params.lock().unwrap().clip_secs as i64;
-        let _ = self.jobs.send(Job::Save {
-            from: end - secs * TICKS,
-            end,
-            out,
-        });
+        self.shared.pending_saves.fetch_add(1, Ordering::AcqRel);
+        if self
+            .jobs
+            .send(Job::Save {
+                from: end - secs * TICKS,
+                end,
+                out,
+            })
+            .is_err()
+        {
+            self.shared.pending_saves.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Takes a captured frame: the `size` picture in the top-left corner of `tex`.
@@ -502,6 +551,7 @@ impl Recorder {
             .factory
             .pipeline(*self.params.lock().unwrap(), size)?;
         let bitrate = p.bitrate(canvas);
+        let run = self.shared.current_run();
         let (tx, rx) = mpsc::channel();
         let busy = Arc::new(AtomicUsize::new(0));
         let dead = Arc::new(AtomicBool::new(false));
@@ -519,6 +569,7 @@ impl Recorder {
                 canvas,
                 codec,
                 frame: TICKS / p.fps.max(1) as i64,
+                run,
                 description: None,
                 session: 0,
                 need_key: true,
@@ -605,6 +656,7 @@ impl Recorder {
         let Some(frames) = audio_due(a.first, now, a.sent) else {
             // Sleep or a stalled PC: the missing time is no part of any clip. The sound starts
             // over at `now` instead of filling the gap with silence.
+            let gap_at = a.first + (a.sent as i128 * TICKS as i128 / RATE as i128) as i64;
             log("recording resumed after a gap");
             let ended = std::mem::replace(
                 a,
@@ -615,6 +667,10 @@ impl Recorder {
                 },
             );
             self.end_audio(ended);
+            if let Some(r) = self.shared.ring.lock().unwrap().as_mut() {
+                r.gap(gap_at);
+            }
+            self.restart();
             return;
         };
         if frames == 0 {
@@ -681,6 +737,7 @@ impl Recorder {
 
     /// Returns once every requested clip is written and the encoders have stored their last
     /// packets, or after `timeout`.
+    #[cfg(test)]
     pub fn flush(&self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         let (tx, rx) = mpsc::channel();
@@ -692,11 +749,19 @@ impl Recorder {
         }
     }
 
-    /// For Quit: stops, writes what was asked for, and closes the replay buffer so its folder
+    /// For Quit: stops recording, waits for every requested clip to finish writing, gives
+    /// encoder threads up to `timeout` to drain, then closes the replay buffer so its folder
     /// can be deleted.
     pub fn close(&self, timeout: Duration) {
         self.stop();
-        self.flush(timeout);
+        let (tx, rx) = mpsc::channel();
+        if self.jobs.send(Job::Flush(tx)).is_ok() {
+            let _ = rx.recv();
+        }
+        let deadline = Instant::now() + timeout;
+        while self.shared.threads.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
         *self.shared.ring.lock().unwrap() = None;
     }
 }
@@ -771,6 +836,7 @@ struct VideoOut {
     canvas: (u32, u32),
     codec: config::Codec,
     frame: i64,
+    run: u64,
     /// The sample description of the packets stored last.
     description: Option<Codec>,
     session: u32,
@@ -827,7 +893,7 @@ impl VideoOut {
             if let Some(description) = description
                 && self.description.as_ref() != Some(&description)
             {
-                let Some(session) = shared.session(description.clone()) else {
+                let Some(session) = shared.session_in_run(description.clone(), self.run) else {
                     continue;
                 };
                 self.session = session;
@@ -865,6 +931,12 @@ fn save_jobs(rx: Receiver<Job>, shared: &Shared, on_saved: impl Fn(Outcome)) {
                     thread::sleep(Duration::from_millis(10));
                 }
                 let result = shared.save(from, end, &out);
+                if shared.pending_saves.fetch_sub(1, Ordering::AcqRel) == 1
+                    && shared.needs_resize.swap(false, Ordering::AcqRel)
+                    && let Err(e) = shared.prepare_ring()
+                {
+                    log(&format!("replay buffer resize failed: {e}"));
+                }
                 match &result {
                     Ok((p, ..)) => log(&format!("clip saved: {}", p.display())),
                     Err(e) => log(&format!("clip failed: {e}")),
@@ -1414,6 +1486,113 @@ mod tests {
         );
         rig.play(T0 + 5 * TICKS, true);
         assert!(!rig.rec.recording());
+    }
+
+    #[test]
+    fn pause_and_resume_does_not_fabricate_video_across_the_gap() {
+        let rig = Rig::new("b5-pause-gap", 30);
+        rig.play(T0 + 10 * TICKS, true);
+        rig.rec.stop();
+        rig.rec.flush(Duration::from_secs(5));
+        // Paused for 25 s, then resumed.
+        let resume_at = T0 + 35 * TICKS;
+        rig.clock.store(resume_at, Ordering::Release);
+        rig.rec.run(None);
+        // Saving right after resume before any new keyframe must not bridge the pause.
+        let out = rig.dir.join("before-key.mp4");
+        rig.rec.save(resume_at + TICKS / 2, out);
+        rig.clock.store(resume_at + TICKS, Ordering::Release);
+        let res = rig.saved.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(res.unwrap_err(), NOTHING_RECORDED);
+
+        // Recording 3 s after resume gives a 3 s clip, not 30 s stretched across the pause.
+        rig.play(resume_at + 4 * TICKS, true);
+        let (_, length) = rig.save("after-resume.mp4");
+        assert_eq!(length, 3 * TICKS);
+    }
+
+    #[test]
+    fn shrinking_clip_length_does_not_invalidate_a_pending_save() {
+        let rig = Rig::new("b6-shrink", 60);
+        // 60 s at 40 Mbps reserves well over MIN_RING.
+        rig.rec.set_params(params(60, 40_000));
+        rig.play(T0 + 60 * TICKS, true);
+        let big_cap = rig
+            .rec
+            .shared
+            .ring
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .capacity();
+        assert!(big_cap > MIN_RING);
+
+        // Queue a 60 s save while the clock is still at end (so the saver waits in SETTLE),
+        // then immediately shrink clip_secs to 15 s and keep writing keyframes.
+        let end = rig.now();
+        let out = rig.dir.join("pending-60s.mp4");
+        rig.rec.save(end, out);
+        rig.rec.set_params(params(15, 40_000));
+        assert_eq!(
+            rig.rec
+                .shared
+                .ring
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .capacity(),
+            big_cap,
+            "ring must not shrink while a save is pending"
+        );
+        // Advance clock and feed keyframes past SETTLE; pending save must keep its full 60 s.
+        rig.play(end + 2 * TICKS, true);
+        let (_, _, length) = rig
+            .saved
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(length, 60 * TICKS);
+        rig.rec.flush(Duration::from_secs(5));
+        let shrunk = rig
+            .rec
+            .shared
+            .ring
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .capacity();
+        assert!(
+            shrunk < big_cap,
+            "ring should shrink once pending saves finish"
+        );
+    }
+
+    #[test]
+    fn close_waits_for_a_pending_save_even_with_a_short_timeout() {
+        let rig = Rig::new("b7-close", 10);
+        rig.play(T0 + 5 * TICKS, true);
+        let end = rig.now();
+        let out = rig.dir.join("quit-save.mp4");
+        rig.rec.save(end, out.clone());
+        // Advance the clock from another thread after 150 ms so the save takes > timeout (20 ms).
+        let clock = rig.clock.clone();
+        let ticker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            clock.store(end + TICKS, Ordering::Release);
+        });
+        rig.rec.close(Duration::from_millis(20));
+        ticker.join().unwrap();
+        let (path, bytes, length) = rig
+            .saved
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(path, out);
+        assert!(bytes > 0);
+        assert_eq!(length, 5 * TICKS);
     }
 
     #[test]

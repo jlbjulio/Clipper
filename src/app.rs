@@ -598,9 +598,18 @@ impl App {
         unique_path(&dir, prefix, &stamp(), ext, &mut self.issued)
     }
 
-    fn save_clip(&mut self) {
+    fn save_clip(&mut self, at: i64) {
         let path = self.save_path(&self.cfg.clips_dir.clone(), "Clip", "mp4");
-        self.rec.save(now_ticks(), path);
+        self.rec.save(at, path);
+    }
+
+    fn hotkey(&mut self, id: i32, at: i64) {
+        match id {
+            HK_CLIP => self.save_clip(at),
+            HK_SHOT => self.screenshot(),
+            HK_PAUSE => self.toggle_pause(),
+            _ => {}
+        }
     }
 
     fn screenshot(&mut self) {
@@ -651,19 +660,16 @@ impl App {
     }
 
     /// Ends recording for Quit: clips already asked for are still written and screenshots
-    /// finish, then the replay buffer is deleted and the message loop ends.
+    /// finish (without showing new notifications), then the replay buffer is deleted and the
+    /// message loop ends.
     fn quit(&mut self) {
         log("quitting");
         drop(self.session.take());
         self.mixer.set_recording(false);
-        // A broken driver must not keep Clipper from quitting.
+        // Pending clip saves always finish; the timeout only bounds stuck GPU encoder threads.
         self.rec.close(Duration::from_secs(30));
-        let deadline = Instant::now() + Duration::from_secs(5);
         while self.pending_shots > 0 {
-            match self
-                .saved_rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
+            match self.saved_rx.recv() {
                 Ok(Saved::Shot(_)) => self.pending_shots -= 1,
                 Ok(Saved::Clip(_)) => {}
                 Err(_) => break,
@@ -766,8 +772,8 @@ impl App {
             (MENU_UPDATE, tx.check_updates.to_string(), true),
             (MENU_QUIT, tx.quit.to_string(), true),
         ];
-        match self.tray.menu(anchor, &items) {
-            MENU_CLIP => self.save_clip(),
+        match tray::popup_menu(self.tray.hwnd, anchor, &items, |ev| self.power(ev)) {
+            MENU_CLIP => self.save_clip(now_ticks()),
             MENU_SHOT => self.screenshot(),
             MENU_PAUSE => self.toggle_pause(),
             MENU_CLIPS => open_folder(&self.cfg.clips_dir),
@@ -1029,12 +1035,8 @@ pub fn run() {
                 app.schedule(false);
             }
             tray::WM_UPDATE => app.update_checked(),
-            WM_HOTKEY => match msg.wParam as i32 {
-                HK_CLIP => app.save_clip(),
-                HK_SHOT => app.screenshot(),
-                HK_PAUSE => app.toggle_pause(),
-                _ => {}
-            },
+            WM_HOTKEY => app.hotkey(msg.wParam as i32, now_ticks()),
+            tray::WM_HOTKEY_AT => app.hotkey(msg.wParam as i32, msg.lParam as i64),
             tray::WM_TRAY => match msg.wParam {
                 NIN_SELECT | NIN_KEYSELECT => open_settings(),
                 x if x == WM_CONTEXTMENU as usize => app.menu(msg.lParam),

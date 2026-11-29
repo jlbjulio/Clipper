@@ -53,8 +53,19 @@ pub struct Ring {
     /// Where the next packet goes in the file.
     cursor: u64,
     index: VecDeque<Entry>,
-    codecs: HashMap<u32, Codec>,
+    /// Each encoder session's codec description and the continuous recording run it belongs to.
+    codecs: HashMap<u32, (Codec, u64)>,
     next_session: u32,
+    /// Continuous recording run; incremented across pause, suspend and stall gaps.
+    run: u64,
+    /// When recording stopped (pause / suspend / idle), if currently stopped.
+    stopped_at: Option<i64>,
+    /// `(stop_time, next_run)` markers: a clip ending after `stop_time` starts in `next_run` or
+    /// later so it never bridges a pause or suspend gap.
+    cuts: Vec<(i64, u64)>,
+    /// Timestamps of unannounced stall gaps: a clip ending after `at` excludes packets at or
+    /// before `at`.
+    gaps: Vec<i64>,
     /// How much history the index keeps, in ticks.
     keep: i64,
 }
@@ -76,14 +87,51 @@ impl Ring {
             index: VecDeque::new(),
             codecs: HashMap::new(),
             next_session: 1,
+            run: 1,
+            stopped_at: None,
+            cuts: Vec::new(),
+            gaps: Vec::new(),
             keep,
         };
         ring.reserve(capacity)?;
         Ok(ring)
     }
 
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    pub fn keep(&self) -> i64 {
+        self.keep
+    }
+
     pub fn set_keep(&mut self, keep: i64) {
         self.keep = keep;
+    }
+
+    pub fn current_run(&self) -> u64 {
+        self.run
+    }
+
+    /// Marks recording as stopped at `at` so saves never stretch video past the pause/suspend.
+    pub fn stop(&mut self, at: i64) {
+        if self.stopped_at.is_none() {
+            self.stopped_at = Some(at);
+        }
+    }
+
+    /// Starts a fresh recording run if recording was stopped, sealing the gap against later saves.
+    pub fn resume(&mut self) {
+        if let Some(at) = self.stopped_at.take() {
+            self.run += 1;
+            self.cuts.push((at, self.run));
+        }
+    }
+
+    /// Marks an unannounced gap (sleep or stall detected by the audio pump) starting at `at`.
+    pub fn gap(&mut self, at: i64) {
+        self.stopped_at = None;
+        self.gaps.push(at);
     }
 
     /// Resizes the file to `capacity` bytes. Growing keeps every packet. Shrinking loses those
@@ -106,11 +154,16 @@ impl Ring {
         Ok(())
     }
 
-    /// A new encoder session producing packets described by `codec`.
+    /// A new encoder session producing packets described by `codec` in the current recording run.
     pub fn session(&mut self, codec: Codec) -> u32 {
+        self.session_in_run(codec, self.run)
+    }
+
+    /// A new encoder session tagged with a specific recording `run`.
+    pub fn session_in_run(&mut self, codec: Codec, run: u64) -> u32 {
         let id = self.next_session;
         self.next_session += 1;
-        self.codecs.insert(id, codec);
+        self.codecs.insert(id, (codec, run));
         id
     }
 
@@ -125,48 +178,120 @@ impl Ring {
         key: bool,
         data: &[u8],
     ) -> io::Result<()> {
+        let entry = Entry {
+            track,
+            session,
+            pts,
+            duration,
+            key,
+            lap: 0,
+            off: 0,
+            len: data.len() as u32,
+        };
+        self.append_with(entry, data, write_all_at)
+    }
+
+    fn append_with(
+        &mut self,
+        entry: Entry,
+        data: &[u8],
+        mut write: impl FnMut(&File, u64, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !self.codecs.contains_key(&entry.session) {
+            return Err(io::Error::other("unknown codec session"));
+        }
         let len = data.len() as u64;
         if len == 0 || len > self.capacity / 4 {
             return Err(io::Error::other(
                 "packet larger than the replay buffer allows",
             ));
         }
+        // On a still screen, audio keeps writing until the ring wraps. Rescue the newest video
+        // GOP before audio would overwrite its keyframe so the screen stays saveable.
+        if entry.track != VIDEO {
+            self.rescue_newest_gop(len, &mut write)?;
+        }
+        self.write_entry(entry, data, &mut write)?;
+        if entry.track == VIDEO && entry.key {
+            self.trim(entry.pts);
+        }
+        Ok(())
+    }
+
+    fn write_entry(
+        &mut self,
+        mut entry: Entry,
+        data: &[u8],
+        write: &mut impl FnMut(&File, u64, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let len = data.len() as u64;
         if self.cursor + len > self.capacity {
             self.lap += 1;
             self.cursor = 0;
         }
-        let (lap, end) = (self.lap, self.cursor + len);
+        let (lap, start, end) = (self.lap, self.cursor, self.cursor + len);
         // The oldest packets are the ones about to be overwritten.
         while let Some(f) = self.index.front() {
-            if f.lap + 1 < lap || (f.lap + 1 == lap && f.off < end) {
+            if evicted(f, lap, end) {
                 self.index.pop_front();
             } else {
                 break;
             }
         }
-        let mut done = 0;
-        while done < data.len() {
-            let n = self
-                .file
-                .seek_write(&data[done..], self.cursor + done as u64)?;
-            if n == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            done += n;
-        }
-        self.index.push_back(Entry {
-            track,
-            session,
-            pts,
-            duration,
-            key,
-            lap,
-            off: self.cursor,
-            len: len as u32,
-        });
+        // Advance the cursor before writing so even a partial or failed write invalidates any
+        // overlapping packet a concurrent save might have read.
         self.cursor = end;
-        if track == VIDEO && key {
-            self.trim(pts);
+        write(&self.file, start, data)?;
+        entry.lap = lap;
+        entry.off = start;
+        entry.len = len as u32;
+        self.index.push_back(entry);
+        Ok(())
+    }
+
+    /// Copies the newest video GOP forward when an incoming audio packet of `incoming` bytes
+    /// would overwrite its keyframe.
+    fn rescue_newest_gop(
+        &mut self,
+        incoming: u64,
+        write: &mut impl FnMut(&File, u64, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (next_lap, next_end) = if self.cursor + incoming > self.capacity {
+            (self.lap + 1, incoming)
+        } else {
+            (self.lap, self.cursor + incoming)
+        };
+        let Some(k) = self.index.iter().rposition(|e| e.track == VIDEO && e.key) else {
+            return Ok(());
+        };
+        if !evicted(&self.index[k], next_lap, next_end) {
+            return Ok(());
+        }
+        let gop: Vec<Entry> = self
+            .index
+            .iter()
+            .skip(k)
+            .filter(|e| e.track == VIDEO)
+            .copied()
+            .collect();
+        let gop_bytes: u64 = gop.iter().map(|e| e.len as u64).sum();
+        if gop_bytes + incoming > self.capacity / 2 {
+            return Ok(());
+        }
+        // Read every packet in the GOP before any write can touch their old offsets.
+        let mut rescued = Vec::with_capacity(gop.len());
+        for e in gop {
+            let mut buf = Vec::with_capacity(e.len as usize);
+            read(&self.file, &e, &mut buf)?;
+            rescued.push((e, buf));
+        }
+        self.index.retain(|e| {
+            !rescued
+                .iter()
+                .any(|(r, _)| r.lap == e.lap && r.off == e.off)
+        });
+        for (e, buf) in rescued {
+            self.write_entry(e, &buf, write)?;
         }
         Ok(())
     }
@@ -178,20 +303,31 @@ impl Ring {
         let Some(key) = self
             .index
             .iter()
-            .take_while(|e| e.pts <= horizon)
-            .filter(|e| e.track == VIDEO && e.key)
+            .filter(|e| e.track == VIDEO && e.key && e.pts <= horizon)
             .map(|e| e.pts)
-            .last()
+            .max()
         else {
             return;
         };
-        while self.index.front().is_some_and(|e| e.pts < key) {
-            self.index.pop_front();
-        }
+        self.index.retain(|e| e.pts >= key);
         if self.codecs.len() > 16 {
             let live: Vec<u32> = self.index.iter().map(|e| e.session).collect();
-            self.codecs.retain(|s, _| live.contains(s));
+            // Keep the newest sessions even before their first packet arrives so an active track
+            // never loses its description while waiting to emit.
+            self.codecs
+                .retain(|&s, _| live.contains(&s) || s + 16 >= self.next_session);
         }
+        let (index, codecs) = (&self.index, &self.codecs);
+        self.cuts.retain(|&(_, run)| {
+            index
+                .iter()
+                .any(|e| codecs.get(&e.session).map_or(0, |&(_, r)| r) < run)
+        });
+        self.gaps.retain(|&at| index.iter().any(|e| e.pts <= at));
+    }
+
+    fn session_run(&self, session: u32) -> u64 {
+        self.codecs.get(&session).map_or(0, |&(_, run)| run)
     }
 
     /// True while the bytes of `e` have not been overwritten.
@@ -207,13 +343,42 @@ impl Ring {
     /// The packets for a clip of `[from, end)`. The video starts on the last keyframe at or
     /// before `from` (or the first one after it, when recording started later). When the window
     /// spans encoder sessions with different codec descriptions (a fallback to another encoder,
-    /// another GPU), only the newest run of matching ones is kept: one track never carries two
-    /// sample descriptions. `None` when no video keyframe is in range.
+    /// another GPU) or a pause/suspend gap, only the newest continuous run is kept: one track
+    /// never carries two sample descriptions or bridges unrecorded time. `None` when no video
+    /// keyframe is in range.
     pub fn window(&self, from: i64, end: i64) -> Option<Window> {
+        // While stopped, do not extend the clip into the unrecorded pause/suspend time.
+        let end = match self.stopped_at {
+            Some(at) if end > at => at,
+            _ => end,
+        };
+        if end <= from {
+            return None;
+        }
+        let min_run = self
+            .cuts
+            .iter()
+            .filter(|&&(at, _)| at < end)
+            .map(|&(_, run)| run)
+            .max()
+            .unwrap_or(1);
+        let min_pts = self
+            .gaps
+            .iter()
+            .copied()
+            .filter(|&at| at < end)
+            .max()
+            .map_or(i64::MIN, |at| at.saturating_add(1));
+
         let mut video: Vec<Entry> = self
             .index
             .iter()
-            .filter(|e| e.track == VIDEO && e.pts < end)
+            .filter(|e| {
+                e.track == VIDEO
+                    && e.pts >= min_pts
+                    && e.pts < end
+                    && self.session_run(e.session) >= min_run
+            })
             .copied()
             .collect();
         video.sort_by_key(|e| e.pts);
@@ -221,7 +386,7 @@ impl Ring {
             .iter()
             .rposition(|e| e.key && e.pts <= from)
             .or_else(|| video.iter().position(|e| e.key))?;
-        let (codec, video) = self.newest_run(&video[first..]);
+        let (codec, video_run, video) = self.newest_run(&video[first..])?;
         let first = video.iter().position(|e| e.key)?;
         let video = video[first..].to_vec();
         let start = from.max(video[0].pts);
@@ -240,16 +405,20 @@ impl Ring {
                 let mut entries: Vec<Entry> = self
                     .index
                     .iter()
-                    .filter(|e| e.track == t && e.pts + e.duration > start && e.pts < end)
+                    .filter(|e| {
+                        e.track == t
+                            && e.pts >= min_pts
+                            && self.session_run(e.session) == video_run
+                            && e.pts + e.duration > start
+                            && e.pts < end
+                    })
                     .copied()
                     .collect();
                 entries.sort_by_key(|e| e.pts);
-                (!entries.is_empty()).then(|| {
-                    let (codec, entries) = self.newest_run(&entries);
-                    Part {
-                        codec,
-                        entries: entries.to_vec(),
-                    }
+                let (codec, _, entries) = self.newest_run(&entries)?;
+                Some(Part {
+                    codec,
+                    entries: entries.to_vec(),
                 })
             })
             .collect();
@@ -264,16 +433,31 @@ impl Ring {
         })
     }
 
-    /// The last stretch of `entries` whose sessions all share one codec description.
-    fn newest_run<'a>(&self, entries: &'a [Entry]) -> (Codec, &'a [Entry]) {
-        let codec = |e: &Entry| &self.codecs[&e.session];
-        let last = codec(entries.last().unwrap());
+    /// The last stretch of `entries` whose sessions all share one codec description and run.
+    fn newest_run<'a>(&self, entries: &'a [Entry]) -> Option<(Codec, u64, &'a [Entry])> {
+        let last = self.codecs.get(&entries.last()?.session)?;
         let from = entries
             .iter()
-            .rposition(|e| codec(e) != last)
+            .rposition(|e| self.codecs.get(&e.session) != Some(last))
             .map_or(0, |i| i + 1);
-        (last.clone(), &entries[from..])
+        Some((last.0.clone(), last.1, &entries[from..]))
     }
+}
+
+fn evicted(e: &Entry, lap: u64, end: u64) -> bool {
+    e.lap + 1 < lap || (e.lap + 1 == lap && e.off < end)
+}
+
+fn write_all_at(file: &File, off: u64, data: &[u8]) -> io::Result<()> {
+    let mut done = 0;
+    while done < data.len() {
+        let n = file.seek_write(&data[done..], off + done as u64)?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        done += n;
+    }
+    Ok(())
 }
 
 fn intact(e: &Entry, lap: u64, cursor: u64, capacity: u64) -> bool {
@@ -465,6 +649,134 @@ mod tests {
             let tag = u32::from_le_bytes(content(&r, e)[..4].try_into().unwrap());
             assert_eq!(tag as i64 * T, e.pts);
         }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn trim_keeps_fresh_session_and_missing_codec_never_panics() {
+        let (mut r, dir) = ring("b1-codec", 1 << 20, 5 * T);
+        let mut video = 0;
+        for i in 0..20 {
+            video = r.session(h264());
+            r.append(VIDEO, video, i * T, T, true, &[1]).unwrap();
+        }
+        // Brand-new audio session that has not emitted its first packet yet.
+        let fresh_audio = r.session(aac());
+        // A keyframe triggers trim while `fresh_audio` still has zero indexed packets.
+        r.append(VIDEO, video, 20 * T, T, true, &[1]).unwrap();
+        r.append(1, fresh_audio, 20 * T, T, true, &[2]).unwrap();
+        let w = r.window(15 * T, 21 * T).unwrap();
+        assert_eq!(w.audio.len(), 1);
+
+        // Even if a codec entry is missing, append rejects it and window never panics.
+        assert!(r.append(1, 9999, 21 * T, T, true, &[3]).is_err());
+        r.codecs.remove(&fresh_audio);
+        let w = r.window(15 * T, 21 * T).unwrap();
+        assert!(w.audio.is_empty());
+        r.codecs.remove(&video);
+        let w = r.window(15 * T, 21 * T).unwrap();
+        assert!(w.video.entries.iter().all(|e| e.session != video));
+        r.codecs.clear();
+        assert!(r.window(15 * T, 21 * T).is_none());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn partial_write_invalidates_overlapped_packet() {
+        let (mut r, dir) = ring("b2-partial", 1000, 1000 * T);
+        let s = r.session(h264());
+        r.append(VIDEO, s, 0, T, true, &bytes(0, 200)).unwrap();
+        let old = r.window(0, T).unwrap().video.entries[0];
+        assert!(r.intact(&old));
+        for i in 1..5 {
+            r.append(VIDEO, s, i * T, T, false, &bytes(i as u32, 200))
+                .unwrap();
+        }
+        // Next write wraps to offset 0, partially overwrites `old`, then fails.
+        let entry = Entry {
+            track: VIDEO,
+            session: s,
+            pts: 5 * T,
+            duration: T,
+            key: false,
+            lap: 0,
+            off: 0,
+            len: 200,
+        };
+        let res = r.append_with(entry, &bytes(5, 200), |file, off, d| {
+            file.seek_write(&d[..50], off)?;
+            Err(io::Error::other("disk full"))
+        });
+        assert!(res.is_err());
+        assert!(
+            !r.intact(&old),
+            "a partial write must invalidate the overwritten packet"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn still_screen_keeps_newest_video_gop_when_audio_wraps() {
+        let (mut r, dir) = ring("b3-still", 1000, 1000 * T);
+        let v = r.session(h264());
+        let a1 = r.session(aac());
+        let a2 = r.session(aac());
+        let a3 = r.session(aac());
+        let key_data = bytes(100, 80);
+        let delta_data = bytes(101, 40);
+        r.append(VIDEO, v, 0, T, true, &key_data).unwrap();
+        r.append(VIDEO, v, T, T, false, &delta_data).unwrap();
+        // Flood all three audio tracks across several full laps of the ring.
+        for i in 0..80i64 {
+            for (track, sess) in [(1, a1), (2, a2), (3, a3)] {
+                r.append(track, sess, i * T, T, true, &bytes(i as u32, 30))
+                    .unwrap();
+            }
+        }
+        let w = r.window(50 * T, 80 * T).unwrap();
+        assert_eq!(w.video.entries.len(), 2);
+        assert!(w.video.entries[0].key);
+        assert_eq!(content(&r, &w.video.entries[0]), key_data);
+        assert_eq!(content(&r, &w.video.entries[1]), delta_data);
+        assert_eq!(w.audio.len(), 3);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn pause_and_resume_gaps_are_never_bridged() {
+        let (mut r, dir) = ring("b5-gap", 1 << 20, 1000 * T);
+        let v1 = r.session(h264());
+        let a1 = r.session(aac());
+        for i in 0..10 {
+            r.append(VIDEO, v1, i * T, T, i % 2 == 0, &[1]).unwrap();
+            r.append(1, a1, i * T, T, true, &[2]).unwrap();
+        }
+        // Pause at 10 s.
+        r.stop(10 * T);
+        // Immediate save at 10 s still gets the 10 s recorded before the pause.
+        let w = r.window(0, 10 * T).unwrap();
+        assert_eq!((w.start, w.end), (0, 10 * T));
+        // Saving 25 s later while still paused must not fabricate video into the pause.
+        assert!(r.window(25 * T, 35 * T).is_none());
+        let w = r.window(5 * T, 35 * T).unwrap();
+        assert_eq!((w.start, w.end), (5 * T, 10 * T));
+
+        // Resume at 35 s: before a new keyframe arrives, saving must not reuse pre-pause video.
+        r.resume();
+        assert!(r.window(6 * T, 36 * T).is_none());
+
+        // New video and audio after resume (36..39 s): a 30 s save starts at 36 s, length 3 s.
+        let v2 = r.session(h264());
+        let a2 = r.session(aac());
+        for i in 36..39 {
+            r.append(VIDEO, v2, i * T, T, i == 36, &[3]).unwrap();
+            r.append(1, a2, i * T, T, true, &[4]).unwrap();
+        }
+        let w = r.window(9 * T, 39 * T).unwrap();
+        assert_eq!((w.start, w.end), (36 * T, 39 * T));
+        assert_eq!(w.video.entries.len(), 3);
+        assert_eq!(w.audio[0].entries.len(), 3);
+        assert!(w.audio[0].entries.iter().all(|e| e.pts >= 36 * T));
         std::fs::remove_dir_all(dir).ok();
     }
 }

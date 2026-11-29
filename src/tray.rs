@@ -1,7 +1,7 @@
 //! The notification-area icon, its menu, and the "saved" notifications. A hidden window owns
 //! the icon and the global shortcuts; the settings window finds it by class name.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -12,11 +12,12 @@ use windows_sys::Win32::UI::Shell::{
     NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetSystemMetrics,
-    HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
-    SetForegroundWindow, SetWindowTextW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, WM_APP, WM_DISPLAYCHANGE, WM_HOTKEY, WM_NULL, WM_POWERBROADCAST, WNDCLASSW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, EndMenu,
+    GetSystemMetrics, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+    SM_CXSMICON, SetForegroundWindow, SetWindowTextW, TPM_BOTTOMALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_DISPLAYCHANGE, WM_HOTKEY, WM_NULL,
+    WM_POWERBROADCAST, WNDCLASSW,
 };
 
 pub const CLASS: &str = "ClipperTray";
@@ -42,6 +43,8 @@ pub const WM_RECHECK: u32 = WM_APP + 9;
 pub const WM_UPDATE: u32 = WM_APP + 10;
 /// The video encoder started or stopped producing: the icon and status change.
 pub const WM_STATE: u32 = WM_APP + 11;
+/// A hotkey deferred while the tray menu was open; `lParam` holds its original `now_ticks()`.
+pub const WM_HOTKEY_AT: u32 = WM_APP + 12;
 
 const CALLBACK: u32 = WM_APP + 100;
 
@@ -49,6 +52,36 @@ thread_local! {
     /// Messages for the main loop that arrived while a modal loop (the tray menu) dispatched
     /// them here; posted again once it ends.
     static DEFERRED: RefCell<Vec<(u32, WPARAM, LPARAM)>> = const { RefCell::new(Vec::new()) };
+    /// Active while `popup_menu` runs so power events (sleep/resume) are handled immediately
+    /// instead of waiting for the user to close the menu.
+    static POWER_CB: Cell<Option<*mut dyn FnMut(u32)>> = const { Cell::new(None) };
+}
+
+struct PowerGuard;
+impl Drop for PowerGuard {
+    fn drop(&mut self) {
+        POWER_CB.set(None);
+    }
+}
+
+fn defer_message(msg: u32, w: WPARAM, l: LPARAM, now: i64) -> (u32, WPARAM, LPARAM) {
+    if msg == WM_HOTKEY {
+        (WM_HOTKEY_AT, w, now as LPARAM)
+    } else {
+        (msg, w, l)
+    }
+}
+
+unsafe fn run_power_cb(event: u32) -> bool {
+    if let Some(cb) = POWER_CB.get() {
+        unsafe {
+            EndMenu();
+            (*cb)(event);
+        }
+        true
+    } else {
+        false
+    }
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -98,8 +131,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             return 0;
         }
         if msg == WM_POWERBROADCAST {
-            PostMessageW(hwnd, WM_POWER, w, 0);
+            if !run_power_cb(w as u32) {
+                PostMessageW(hwnd, WM_POWER, w, 0);
+            }
             return 1;
+        }
+        if msg == WM_POWER && run_power_cb(w as u32) {
+            return 0;
         }
         // A game switching the display mode: its capture needs restarting now.
         if msg == WM_DISPLAYCHANGE {
@@ -107,8 +145,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         // The main loop handles these before dispatching, so they only get here from a modal
         // loop. Clicks on the icon meanwhile are dropped, as menus do.
-        if msg == WM_HOTKEY || (WM_RELOAD..=WM_STATE).contains(&msg) {
-            DEFERRED.with_borrow_mut(|d| d.push((msg, w, l)));
+        if msg == WM_HOTKEY || (WM_RELOAD..=WM_HOTKEY_AT).contains(&msg) {
+            let item = defer_message(msg, w, l, crate::now_ticks());
+            DEFERRED.with_borrow_mut(|d| d.push(item));
             return 0;
         }
         DefWindowProcW(hwnd, msg, w, l)
@@ -247,52 +286,99 @@ impl Tray {
     pub fn set_status(&self, status: &str) {
         unsafe { SetWindowTextW(self.hwnd, wide(status).as_ptr()) };
     }
+}
 
-    /// Shows the menu at `anchor` (the shell's point for the icon, packed as in `wParam` of the
-    /// icon callback) and returns the chosen item id (0 when dismissed).
-    /// Items are (id, label, enabled); id 0 draws a separator.
-    pub fn menu(&self, anchor: isize, items: &[(u32, String, bool)]) -> u32 {
-        unsafe {
-            let menu = CreatePopupMenu();
-            for (id, label, enabled) in items {
-                if *id == 0 {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
-                } else {
-                    let flags = MF_STRING | if *enabled { 0 } else { MF_GRAYED };
-                    AppendMenuW(menu, flags, *id as usize, wide(label).as_ptr());
-                }
+/// Shows the menu at `anchor` (the shell's point for the icon, packed as in `wParam` of the
+/// icon callback) and returns the chosen item id (0 when dismissed).
+/// Items are (id, label, enabled); id 0 draws a separator.
+/// Power events arriving while the menu is open invoke `on_power` immediately and dismiss it.
+pub fn popup_menu(
+    hwnd: HWND,
+    anchor: isize,
+    items: &[(u32, String, bool)],
+    mut on_power: impl FnMut(u32),
+) -> u32 {
+    unsafe {
+        let menu = CreatePopupMenu();
+        for (id, label, enabled) in items {
+            if *id == 0 {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
+            } else {
+                let flags = MF_STRING | if *enabled { 0 } else { MF_GRAYED };
+                AppendMenuW(menu, flags, *id as usize, wide(label).as_ptr());
             }
-            // GET_X_LPARAM / GET_Y_LPARAM: signed, since monitors left of or above the main
-            // one have negative coordinates.
-            let (x, y) = (
-                anchor as u16 as i16 as i32,
-                (anchor >> 16) as u16 as i16 as i32,
-            );
-            // Required so the menu closes when the user clicks elsewhere.
-            SetForegroundWindow(self.hwnd);
-            let chosen = TrackPopupMenu(
+        }
+        // GET_X_LPARAM / GET_Y_LPARAM: signed, since monitors left of or above the main
+        // one have negative coordinates.
+        let (x, y) = (
+            anchor as u16 as i16 as i32,
+            (anchor >> 16) as u16 as i16 as i32,
+        );
+        // Required so the menu closes when the user clicks elsewhere.
+        SetForegroundWindow(hwnd);
+        let chosen = {
+            let cb: &mut dyn FnMut(u32) = &mut on_power;
+            let raw: *mut (dyn FnMut(u32) + 'static) = std::mem::transmute(cb);
+            POWER_CB.set(Some(raw));
+            let _guard = PowerGuard;
+            TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
                 x,
                 y,
                 0,
-                self.hwnd,
+                hwnd,
                 null_mut(),
-            );
-            // Documented companion of SetForegroundWindow above: without it the menu can fail
-            // to close or reopen on the next click.
-            PostMessageW(self.hwnd, WM_NULL, 0, 0);
-            DestroyMenu(menu);
-            for (msg, w, l) in DEFERRED.take() {
-                PostMessageW(self.hwnd, msg, w, l);
-            }
-            chosen as u32
+            )
+        };
+        // Documented companion of SetForegroundWindow above: without it the menu can fail
+        // to close or reopen on the next click.
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        for (msg, w, l) in DEFERRED.take() {
+            PostMessageW(hwnd, msg, w, l);
         }
+        chosen as u32
     }
 }
 
 impl Drop for Tray {
     fn drop(&mut self) {
         unsafe { Shell_NotifyIconW(NIM_DELETE, &self.data) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_hotkey_keeps_its_original_timestamp() {
+        let stamped = defer_message(WM_HOTKEY, 1, 0x0047_0001, 123_456_789);
+        assert_eq!(stamped, (WM_HOTKEY_AT, 1, 123_456_789));
+        // Already-stamped hotkeys and other app messages keep their payload intact.
+        assert_eq!(
+            defer_message(WM_HOTKEY_AT, 1, 123_456_789, 999_999_999),
+            (WM_HOTKEY_AT, 1, 123_456_789)
+        );
+        assert_eq!(defer_message(WM_RELOAD, 0, 0, 999), (WM_RELOAD, 0, 0));
+    }
+
+    #[test]
+    fn power_broadcast_runs_immediately_while_menu_is_open() {
+        let mut seen = Vec::new();
+        {
+            let mut cb = |ev: u32| seen.push(ev);
+            let dyn_cb: &mut dyn FnMut(u32) = &mut cb;
+            let raw: *mut (dyn FnMut(u32) + 'static) = unsafe { std::mem::transmute(dyn_cb) };
+            POWER_CB.set(Some(raw));
+            let _guard = PowerGuard;
+            let r = unsafe { wndproc(null_mut(), WM_POWERBROADCAST, 4, 0) };
+            assert_eq!(r, 1);
+            let r2 = unsafe { wndproc(null_mut(), WM_POWER, 18, 0) };
+            assert_eq!(r2, 0);
+        }
+        assert_eq!(seen, vec![4, 18]);
+        assert!(DEFERRED.take().is_empty());
     }
 }
