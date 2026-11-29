@@ -110,6 +110,43 @@ impl Quality {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Codec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl Codec {
+    pub const ALL: [Codec; 3] = [Codec::H264, Codec::Hevc, Codec::Av1];
+
+    fn key(self) -> &'static str {
+        match self {
+            Codec::H264 => "h264",
+            Codec::Hevc => "hevc",
+            Codec::Av1 => "av1",
+        }
+    }
+}
+
+/// What "system audio" records: every program, or only the game being recorded.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AudioSource {
+    All,
+    Game,
+}
+
+impl AudioSource {
+    pub const ALL: [AudioSource; 2] = [AudioSource::All, AudioSource::Game];
+
+    fn key(self) -> &'static str {
+        match self {
+            AudioSource::All => "all",
+            AudioSource::Game => "game",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Config {
     pub clip_secs: u32,
@@ -141,6 +178,17 @@ pub struct Config {
     pub shots_dir: PathBuf,
     pub notify: bool,
     pub autostart: bool,
+    pub codec: Codec,
+    pub audio_source: AudioSource,
+    /// Game and microphone on tracks of their own besides the mix.
+    pub separate_tracks: bool,
+    /// The game's name in clip and screenshot file names.
+    pub name_by_game: bool,
+    /// A subfolder per game inside the clips and screenshots folders.
+    pub folder_per_game: bool,
+    /// Tone-map an HDR screen to SDR so clips look right everywhere.
+    pub hdr_tonemap: bool,
+    pub update_check: bool,
 }
 
 pub const CLIP_LENGTHS: [u32; 5] = [15, 30, 60, 90, 120];
@@ -151,8 +199,17 @@ pub const BITRATES: std::ops::RangeInclusive<u32> = 1_000..=100_000;
 /// Videos\Captures, where Windows' own Game Bar saves clips and screenshots. The Videos folder
 /// comes from Windows, so it follows a library moved to OneDrive or another drive.
 fn captures() -> PathBuf {
-    use windows::Win32::UI::Shell::{FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-    let videos = unsafe { SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None) }
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_Videos)
+        .unwrap_or_else(|| {
+            PathBuf::from(env::var_os("USERPROFILE").unwrap_or_default()).join("Videos")
+        })
+        .join("Captures")
+}
+
+/// A folder Windows knows by id (Videos, Downloads...), wherever the user moved it.
+pub fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }
         .ok()
         .and_then(|p| {
             let path = unsafe { p.to_string() }.ok();
@@ -160,10 +217,12 @@ fn captures() -> PathBuf {
             path
         })
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env::var_os("USERPROFILE").unwrap_or_default()).join("Videos")
-        });
-    videos.join("Captures")
+}
+
+/// True when `path` is inside `dir`, ignoring case as Windows does.
+pub fn is_inside(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    let dir = dir.to_string_lossy().trim_end_matches('\\').to_lowercase() + "\\";
+    path.to_string_lossy().to_lowercase().starts_with(&dir)
 }
 
 impl Default for Config {
@@ -199,6 +258,13 @@ impl Default for Config {
             shots_dir: captures(),
             notify: true,
             autostart: true,
+            codec: Codec::H264,
+            audio_source: AudioSource::All,
+            separate_tracks: false,
+            name_by_game: true,
+            folder_per_game: false,
+            hdr_tonemap: true,
+            update_check: false,
         }
     }
 }
@@ -284,6 +350,23 @@ impl Config {
                 "screenshots_folder" if !value.is_empty() => c.shots_dir = value.into(),
                 "notifications" => c.notify = flag().unwrap_or(c.notify),
                 "start_with_windows" => c.autostart = flag().unwrap_or(c.autostart),
+                "codec" => {
+                    c.codec = Codec::ALL
+                        .into_iter()
+                        .find(|k| k.key() == value)
+                        .unwrap_or(c.codec)
+                }
+                "audio_source" => {
+                    c.audio_source = AudioSource::ALL
+                        .into_iter()
+                        .find(|k| k.key() == value)
+                        .unwrap_or(c.audio_source)
+                }
+                "separate_tracks" => c.separate_tracks = flag().unwrap_or(c.separate_tracks),
+                "name_by_game" => c.name_by_game = flag().unwrap_or(c.name_by_game),
+                "folder_per_game" => c.folder_per_game = flag().unwrap_or(c.folder_per_game),
+                "hdr_tonemap" => c.hdr_tonemap = flag().unwrap_or(c.hdr_tonemap),
+                "update_check" => c.update_check = flag().unwrap_or(c.update_check),
                 _ => {}
             }
         }
@@ -298,7 +381,9 @@ impl Config {
              record_desktop = {}\nextra_games = {}\nfollow_focus = {}\nmonitor = {}\ngpu = {}\n\
              clip_hotkey = {}\nscreenshot_hotkey = {}\npause_hotkey = {}\n\
              clips_folder = {}\nscreenshots_folder = {}\n\
-             notifications = {}\nstart_with_windows = {}\n",
+             notifications = {}\nstart_with_windows = {}\n\
+             codec = {}\naudio_source = {}\nseparate_tracks = {}\n\
+             name_by_game = {}\nfolder_per_game = {}\nhdr_tonemap = {}\nupdate_check = {}\n",
             self.clip_secs,
             self.fps,
             self.quality.key(),
@@ -324,7 +409,22 @@ impl Config {
             self.shots_dir.display(),
             self.notify,
             self.autostart,
+            self.codec.key(),
+            self.audio_source.key(),
+            self.separate_tracks,
+            self.name_by_game,
+            self.folder_per_game,
+            self.hdr_tonemap,
+            self.update_check,
         )
+    }
+
+    /// True when two actions share a shortcut: only one of them could ever fire.
+    pub fn duplicate_keys(&self) -> bool {
+        let keys = [self.clip_key, self.shot_key, self.pause_key];
+        keys.iter()
+            .enumerate()
+            .any(|(i, k)| k.is_set() && keys[..i].contains(k))
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -374,17 +474,80 @@ mod tests {
             shots_dir: r"D:\Shots".into(),
             notify: false,
             autostart: false,
+            codec: Codec::Av1,
+            audio_source: AudioSource::Game,
+            separate_tracks: true,
+            name_by_game: false,
+            folder_per_game: true,
+            hdr_tonemap: false,
+            update_check: true,
         };
         assert_eq!(Config::parse(&c.to_text()), c);
+        let hevc = Config {
+            codec: Codec::Hevc,
+            ..Config::default()
+        };
+        assert_eq!(Config::parse(&hevc.to_text()).codec, Codec::Hevc);
     }
 
     #[test]
     fn bad_values_fall_back_to_defaults() {
         let c = Config::parse(
             "fps = 75\nclip_seconds = -3\nquality = ultra\nclip_hotkey = Alt+Banana\ncursor = maybe\n\
-             bitrate_kbps = 50\nrecord_desktop = sometimes",
+             bitrate_kbps = 50\nrecord_desktop = sometimes\ncodec = vp9\naudio_source = mic\n\
+             separate_tracks = 1\nname_by_game = yes\nfolder_per_game = no\nhdr_tonemap = on\n\
+             update_check = daily\nclip_seconds = 601",
         );
         assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn new_settings_default_to_todays_behavior() {
+        let c = Config::parse("");
+        assert_eq!(
+            (c.codec, c.audio_source, c.separate_tracks),
+            (Codec::H264, AudioSource::All, false)
+        );
+        assert_eq!(
+            (
+                c.name_by_game,
+                c.folder_per_game,
+                c.hdr_tonemap,
+                c.update_check
+            ),
+            (true, false, true, false)
+        );
+        // Buffers up to ten minutes are accepted.
+        assert_eq!(Config::parse("clip_seconds = 600").clip_secs, 600);
+    }
+
+    #[test]
+    fn inside_a_folder_ignores_case_and_partial_names() {
+        let dl = std::path::Path::new(r"C:\Users\Ana\Downloads");
+        assert!(is_inside(
+            std::path::Path::new(r"c:\users\ana\downloads\clipper.exe"),
+            dl
+        ));
+        assert!(is_inside(
+            std::path::Path::new(r"C:\Users\Ana\Downloads\x\clipper.exe"),
+            std::path::Path::new(r"C:\Users\Ana\Downloads\")
+        ));
+        assert!(!is_inside(
+            std::path::Path::new(r"C:\Users\Ana\Downloads2\clipper.exe"),
+            dl
+        ));
+    }
+
+    #[test]
+    fn one_shortcut_for_two_actions_is_a_duplicate() {
+        let mut c = Config::default();
+        assert!(!c.duplicate_keys());
+        c.pause_key = c.clip_key;
+        assert!(c.duplicate_keys());
+        // Unassigned shortcuts never clash.
+        c.clip_key = Hotkey::NONE;
+        c.pause_key = Hotkey::NONE;
+        assert!(!c.duplicate_keys());
     }
 
     #[test]

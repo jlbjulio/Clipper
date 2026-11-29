@@ -1,20 +1,22 @@
 //! The notification-area icon, its menu, and the "saved" notifications. A hidden window owns
 //! the icon and the global shortcuts; the settings window finds it by class name.
 
+use std::cell::RefCell;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
     NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
-    GetSystemMetrics, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW,
-    SM_CXSMICON, SetForegroundWindow, SetWindowTextW, TPM_BOTTOMALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WNDCLASSW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetSystemMetrics,
+    HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
+    SetForegroundWindow, SetWindowTextW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WM_APP, WM_HOTKEY, WM_NULL, WM_POWERBROADCAST, WNDCLASSW,
 };
 
 pub const CLASS: &str = "ClipperTray";
@@ -25,15 +27,47 @@ pub const WM_RELOAD: u32 = WM_APP + 2;
 /// Sent by the settings window while it listens for a new shortcut, so ours don't fire.
 pub const WM_KEYS_OFF: u32 = WM_APP + 3;
 pub const WM_KEYS_ON: u32 = WM_APP + 4;
-/// A clip or screenshot finished; `lParam` owns a boxed `Saved`.
+/// A clip or screenshot finished; the results wait in the app's channel.
 pub const WM_SAVED: u32 = WM_APP + 5;
 /// Explorer restarted and the icon must be added again.
 pub const WM_RECREATE: u32 = WM_APP + 6;
+/// The PC is going to sleep or woke up; `wParam` is the `PBT_*` event.
+pub const WM_POWER: u32 = WM_APP + 7;
+/// Recording skipped a gap (the PC stalled or slept) and needs a fresh capture session.
+pub const WM_RESTART: u32 = WM_APP + 8;
 
 const CALLBACK: u32 = WM_APP + 100;
 
+thread_local! {
+    /// Messages for the main loop that arrived while a modal loop (the tray menu) dispatched
+    /// them here; posted again once it ends.
+    static DEFERRED: RefCell<Vec<(u32, WPARAM, LPARAM)>> = const { RefCell::new(Vec::new()) };
+}
+
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// The program file of the process that owns `hwnd`.
+pub fn window_exe(hwnd: HWND) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(process);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]).into())
+    }
 }
 
 fn copy(dst: &mut [u16], s: &str) {
@@ -42,17 +76,28 @@ fn copy(dst: &mut [u16], s: &str) {
     dst[w.len()] = 0;
 }
 
-static mut TASKBAR_CREATED: u32 = 0;
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if msg == CALLBACK {
-            // NOTIFYICON_VERSION_4: the low word of lParam is the event, wParam the anchor point.
-            PostMessageW(hwnd, WM_TRAY, (l as u32 & 0xFFFF) as usize, 0);
+            // NOTIFYICON_VERSION_4: the low word of lParam is the event, wParam the anchor point
+            // (where the menu goes, also when opened from the keyboard).
+            PostMessageW(hwnd, WM_TRAY, (l as u32 & 0xFFFF) as usize, w as isize);
             return 0;
         }
-        if msg == TASKBAR_CREATED && msg != 0 {
+        if msg == TASKBAR_CREATED.load(Ordering::Relaxed) && msg != 0 {
             PostMessageW(hwnd, WM_RECREATE, 0, 0);
+            return 0;
+        }
+        if msg == WM_POWERBROADCAST {
+            PostMessageW(hwnd, WM_POWER, w, 0);
+            return 1;
+        }
+        // The main loop handles these before dispatching, so they only get here from a modal
+        // loop. Clicks on the icon meanwhile are dropped, as menus do.
+        if msg == WM_HOTKEY || (WM_RELOAD..=WM_RESTART).contains(&msg) {
+            DEFERRED.with_borrow_mut(|d| d.push((msg, w, l)));
             return 0;
         }
         DefWindowProcW(hwnd, msg, w, l)
@@ -116,7 +161,10 @@ impl Tray {
                 ..std::mem::zeroed()
             };
             RegisterClassW(&wc);
-            TASKBAR_CREATED = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+            TASKBAR_CREATED.store(
+                RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+                Ordering::Relaxed,
+            );
             // A real (never shown) top-level window: message-only windows miss the TaskbarCreated
             // broadcast and cannot be found by the settings window.
             let hwnd = CreateWindowExW(
@@ -180,9 +228,10 @@ impl Tray {
         unsafe { SetWindowTextW(self.hwnd, wide(status).as_ptr()) };
     }
 
-    /// Shows the menu at the cursor and returns the chosen item id (0 when dismissed).
+    /// Shows the menu at `anchor` (the shell's point for the icon, packed as in `wParam` of the
+    /// icon callback) and returns the chosen item id (0 when dismissed).
     /// Items are (id, label, enabled); id 0 draws a separator.
-    pub fn menu(&self, items: &[(u32, String, bool)]) -> u32 {
+    pub fn menu(&self, anchor: isize, items: &[(u32, String, bool)]) -> u32 {
         unsafe {
             let menu = CreatePopupMenu();
             for (id, label, enabled) in items {
@@ -193,20 +242,30 @@ impl Tray {
                     AppendMenuW(menu, flags, *id as usize, wide(label).as_ptr());
                 }
             }
-            let mut pt = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut pt);
+            // GET_X_LPARAM / GET_Y_LPARAM: signed, since monitors left of or above the main
+            // one have negative coordinates.
+            let (x, y) = (
+                anchor as u16 as i16 as i32,
+                (anchor >> 16) as u16 as i16 as i32,
+            );
             // Required so the menu closes when the user clicks elsewhere.
             SetForegroundWindow(self.hwnd);
             let chosen = TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
-                pt.x,
-                pt.y,
+                x,
+                y,
                 0,
                 self.hwnd,
                 null_mut(),
             );
+            // Documented companion of SetForegroundWindow above: without it the menu can fail
+            // to close or reopen on the next click.
+            PostMessageW(self.hwnd, WM_NULL, 0, 0);
             DestroyMenu(menu);
+            for (msg, w, l) in DEFERRED.take() {
+                PostMessageW(self.hwnd, msg, w, l);
+            }
             chosen as u32
         }
     }

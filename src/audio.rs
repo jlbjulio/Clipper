@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -24,6 +24,11 @@ pub struct Mixer {
     /// Chosen devices by name; empty means automatic.
     pub output: Arc<Mutex<String>>,
     pub input: Arc<Mutex<String>>,
+    /// Off while paused or with nothing to record: every device is closed, so Windows shows no
+    /// microphone in use and the audio engine can idle.
+    recording: Arc<AtomicBool>,
+    /// The audio thread, woken to open or close devices at once.
+    thread: Arc<OnceLock<Thread>>,
 }
 
 impl Mixer {
@@ -34,6 +39,17 @@ impl Mixer {
             mic: Arc::new(AtomicBool::new(mic)),
             output: Arc::new(Mutex::new(output.to_string())),
             input: Arc::new(Mutex::new(input.to_string())),
+            recording: Arc::default(),
+            thread: Arc::default(),
+        }
+    }
+
+    /// Opens the devices when recording starts and closes them when it stops.
+    pub fn set_recording(&self, on: bool) {
+        if self.recording.swap(on, Ordering::AcqRel) != on
+            && let Some(t) = self.thread.get()
+        {
+            t.unpark();
         }
     }
 
@@ -254,7 +270,8 @@ struct Opened {
 /// microphone change never interrupts the system audio. A source that fails to open (Windows
 /// can refuse one for a moment while the default device changes) is retried every 10 s.
 pub fn spawn(mixer: Mixer) {
-    thread::spawn(move || {
+    let waker = mixer.thread.clone();
+    let handle = thread::spawn(move || {
         let host = cpal::default_host();
         let apps_ok = apps_supported();
         if !apps_ok {
@@ -269,7 +286,8 @@ pub fn spawn(mixer: Mixer) {
         let mut apps_failures = 0;
         loop {
             let mut wanted: Vec<Source> = Vec::new();
-            if mixer.system.load(Ordering::Acquire) {
+            let recording = mixer.recording.load(Ordering::Acquire);
+            if recording && mixer.system.load(Ordering::Acquire) {
                 let chosen = mixer.output.lock().unwrap().clone();
                 let apps = chosen.is_empty() && apps_ok && apps_failures < 3;
                 // Programs start and quit rarely; a process snapshot every 10 s is plenty.
@@ -289,7 +307,7 @@ pub fn spawn(mixer: Mixer) {
                     );
                 }
             }
-            if mixer.mic.load(Ordering::Acquire) {
+            if recording && mixer.mic.load(Ordering::Acquire) {
                 let chosen = mixer.input.lock().unwrap().clone();
                 wanted.extend(microphone(&host, &chosen).map(|d| Source::Device(d, false)));
             }
@@ -336,9 +354,10 @@ pub fn spawn(mixer: Mixer) {
                 }
             }
             *mixer.sources.lock().unwrap() = open.iter().map(|o| o.queue.clone()).collect();
-            thread::sleep(Duration::from_secs(2));
+            thread::park_timeout(Duration::from_secs(2));
         }
     });
+    let _ = waker.set(handle.thread().clone());
 }
 
 fn kind(loopback: bool) -> &'static str {
@@ -456,7 +475,9 @@ mod apps {
     use windows::Win32::System::Com::StructuredStorage::{
         PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
     };
-    use windows::Win32::System::Com::{BLOB, COINIT_MULTITHREADED, CoInitializeEx};
+    use windows::Win32::System::Com::{
+        BLOB, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, IAgileObject, IAgileObject_Impl,
+    };
     use windows::Win32::System::Variant::VT_BLOB;
     use windows::core::{IUnknown, Interface, implement};
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -464,7 +485,8 @@ mod apps {
 
     use super::{Queue, RATE};
 
-    #[implement(IActivateAudioInterfaceCompletionHandler)]
+    // Agile: Windows calls it back on one of its own threads.
+    #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
     struct Activated(mpsc::Sender<windows::core::Result<IUnknown>>);
 
     impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
@@ -482,6 +504,8 @@ mod apps {
             Ok(())
         }
     }
+
+    impl IAgileObject_Impl for Activated_Impl {}
 
     /// 48 kHz stereo 16-bit; Windows converts whatever the programs play.
     fn format() -> WAVEFORMATEX {
@@ -529,7 +553,8 @@ mod apps {
         let (tx, rx) = mpsc::channel();
         let handler: IActivateAudioInterfaceCompletionHandler = Activated(tx).into();
         unsafe {
-            ActivateAudioInterfaceAsync(
+            // Held until the result arrives: releasing the operation early is not allowed.
+            let _op = ActivateAudioInterfaceAsync(
                 VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
                 &IAudioClient::IID,
                 Some(&*blob),
@@ -578,10 +603,13 @@ mod apps {
         let (ready_tx, ready_rx) = mpsc::channel();
         let quit = stop.clone();
         let thread = thread::spawn(move || {
-            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
             let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
             if event.is_null() {
                 let _ = ready_tx.send(Err("no event for audio capture".to_string()));
+                if com {
+                    unsafe { CoUninitialize() };
+                }
                 return;
             }
             match activate(exclude, HANDLE(event)) {
@@ -602,6 +630,10 @@ mod apps {
                 }
             }
             unsafe { CloseHandle(event) };
+            // Every COM object above is released by now.
+            if com {
+                unsafe { CoUninitialize() };
+            }
         });
         ready_rx
             .recv()

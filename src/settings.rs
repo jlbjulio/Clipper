@@ -34,10 +34,10 @@ use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetWindowRect, GetWindowTextW, IsIconic, IsZoomed, PostMessageW, SW_RESTORE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOWPOS,
-    WM_DPICHANGED, WM_WINDOWPOSCHANGING,
+    EnumThreadWindows, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetWindowRect, GetWindowTextW, IsIconic, IsZoomed, PostMessageW,
+    SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowPos, ShowWindow, WINDOWPOS, WM_DPICHANGED, WM_WINDOWPOSCHANGING,
 };
 
 use crate::capture;
@@ -276,6 +276,21 @@ struct Settings {
     status: Option<Status>,
     accent: Accent,
     icon: egui::TextureHandle,
+    /// clipper.exe runs from Downloads or a temporary folder, which may be cleaned.
+    temporary: bool,
+}
+
+/// True when this program runs from Downloads or a temporary folder (a download opened straight
+/// from its zip): Start with Windows would point at a file that may be gone after a cleanup.
+fn runs_from_temporary_folder() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let downloads = crate::config::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads);
+    [Some(std::env::temp_dir()), downloads]
+        .iter()
+        .flatten()
+        .any(|dir| crate::config::is_inside(&exe, dir))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -508,6 +523,12 @@ impl Settings {
 
     fn capture_key(&mut self, ctx: &egui::Context) {
         let Some(which) = self.listening else { return };
+        // Switching away mid-capture: the keys pressed elsewhere are not ours, and the tray's
+        // shortcuts must work again.
+        if !ctx.input(|i| i.focused) {
+            self.listen(None);
+            return;
+        }
         let pressed = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
                 egui::Event::Key {
@@ -869,7 +890,8 @@ impl Settings {
             row(ui, tx.notifications, None, p, true, |ui| {
                 switch(ui, &mut self.edit.notify, p)
             });
-            row(ui, tx.autostart, None, p, false, |ui| {
+            let note = (self.temporary && self.edit.autostart).then_some(tx.autostart_temporary);
+            row(ui, tx.autostart, note, p, false, |ui| {
                 switch(ui, &mut self.edit.autostart, p)
             });
         });
@@ -878,8 +900,11 @@ impl Settings {
 
     fn footer(&mut self, ui: &mut egui::Ui, tx: &Text, p: &Palette) {
         let dirty = self.edit != self.saved;
+        // Two actions on one shortcut would leave one of them dead; the rows say which.
+        let conflict = self.edit.duplicate_keys();
         ui.horizontal(|ui| {
             let (text, error) = match (&self.message, dirty) {
+                _ if conflict => (tx.key_conflict.to_string(), true),
                 (_, true) => (tx.unsaved.to_string(), false),
                 (Some((m, e)), false) => (m.clone(), *e),
                 (None, false) => (String::new(), false),
@@ -901,7 +926,7 @@ impl Settings {
                     ))
                     .corner_radius(CornerRadius::same(4))
                     .min_size(Vec2::new(120.0, 32.0));
-                let response = ui.add_enabled(dirty, save);
+                let response = ui.add_enabled(dirty && !conflict, save);
                 focus_ring(ui, &response, CornerRadius::same(4), p);
                 if response.clicked() {
                     self.save();
@@ -915,7 +940,9 @@ impl App for Settings {
     fn ui(&mut self, ui: &mut egui::Ui, _backend: &mut SoftwareBackend) {
         let ctx = ui.ctx().clone();
         self.capture_key(&ctx);
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) && self.edit != self.saved
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S))
+            && self.edit != self.saved
+            && !self.edit.duplicate_keys()
         {
             self.save();
         }
@@ -1232,7 +1259,16 @@ fn already_open() -> bool {
         if h.is_null() || GetLastError() != ERROR_ALREADY_EXISTS {
             return false;
         }
-        let other = FindWindowW(null_mut(), wide(TITLE).as_ptr());
+        // The window titled Clipper that this same program owns: an Explorer folder named
+        // Clipper has that title too.
+        let me = std::env::current_exe().ok();
+        let mut other = null_mut();
+        loop {
+            other = FindWindowExW(null_mut(), other, null_mut(), wide(TITLE).as_ptr());
+            if other.is_null() || tray::window_exe(other) == me {
+                break;
+            }
+        }
         if !other.is_null() {
             ShowWindow(other, SW_RESTORE);
             SetForegroundWindow(other);
@@ -1299,6 +1335,7 @@ pub fn run() {
             status: read_status(),
             accent,
             icon: ctx.load_texture("app-icon", image, egui::TextureOptions::LINEAR),
+            temporary: runs_from_temporary_folder(),
         }
     });
 }

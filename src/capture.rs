@@ -10,7 +10,7 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::GENERIC_WRITE;
+use windows::Win32::Foundation::{E_FAIL, GENERIC_WRITE};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP};
@@ -499,30 +499,36 @@ pub fn start(
 /// Grabs the current image of `monitor` and writes it as PNG. WGC delivers the first frame
 /// immediately, even when nothing on screen is changing.
 pub fn screenshot(
-    gpu: &Gpu,
+    gpu: &Arc<Gpu>,
     monitor: HMONITOR,
     path: &Path,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let (tx, rx) = mpsc::sync_channel::<ID3D11Texture2D>(1);
+    let (tx, rx) = mpsc::sync_channel::<Result<ID3D11Texture2D>>(1);
     let tx = std::sync::Mutex::new(Some(tx));
+    let device = gpu.clone();
     let _session = start(
         gpu,
         Source::Monitor(monitor),
         false,
         None,
         move |tex, _, _| {
+            // The frame goes back to Windows' pool when this returns and may be overwritten
+            // with the next one, so the picture is copied out first.
             if let Some(tx) = tx.lock().unwrap().take() {
-                let _ = tx.send(tex.clone());
+                let _ = tx.send(staging_copy(&device, tex));
             }
         },
     )?;
-    let tex = rx.recv_timeout(Duration::from_secs(2))?;
-    let (pixels, w, h) = read_back(gpu, &tex)?;
-    write_png(path, &pixels, w, h)?;
+    let staging = rx.recv_timeout(Duration::from_secs(2))??;
+    let (pixels, w, h) = read_back(gpu, &staging)?;
+    crate::write_through_part(path, |part| {
+        write_png(part, &pixels, w, h).map_err(std::io::Error::other)
+    })?;
     Ok(())
 }
 
-fn read_back(gpu: &Gpu, tex: &ID3D11Texture2D) -> Result<(Vec<u8>, u32, u32)> {
+/// A CPU-readable copy of `tex`.
+fn staging_copy(gpu: &Gpu, tex: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { tex.GetDesc(&mut desc) };
     desc.Usage = D3D11_USAGE_STAGING;
@@ -532,16 +538,21 @@ fn read_back(gpu: &Gpu, tex: &ID3D11Texture2D) -> Result<(Vec<u8>, u32, u32)> {
     let mut staging = None;
     unsafe {
         gpu.device
-            .CreateTexture2D(&desc, None, Some(&mut staging))?
-    };
-    let staging = staging.unwrap();
+            .CreateTexture2D(&desc, None, Some(&mut staging))?;
+        let staging = staging.ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
+        gpu.ctx.CopyResource(&staging, tex);
+        Ok(staging)
+    }
+}
+
+fn read_back(gpu: &Gpu, staging: &ID3D11Texture2D) -> Result<(Vec<u8>, u32, u32)> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { staging.GetDesc(&mut desc) };
     let (w, h) = (desc.Width, desc.Height);
     let mut pixels = vec![0u8; (w * h * 4) as usize];
     unsafe {
-        gpu.ctx.CopyResource(&staging, tex);
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-        gpu.ctx
-            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+        gpu.ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
         for y in 0..h as usize {
             let src = std::slice::from_raw_parts(
                 (map.pData as *const u8).add(y * map.RowPitch as usize),
@@ -549,7 +560,7 @@ fn read_back(gpu: &Gpu, tex: &ID3D11Texture2D) -> Result<(Vec<u8>, u32, u32)> {
             );
             pixels[y * w as usize * 4..][..w as usize * 4].copy_from_slice(src);
         }
-        gpu.ctx.Unmap(&staging, 0);
+        gpu.ctx.Unmap(staging, 0);
     }
     // The desktop's alpha channel is undefined; make every pixel opaque.
     pixels

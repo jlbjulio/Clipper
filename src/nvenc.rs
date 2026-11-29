@@ -178,6 +178,18 @@ impl NvEnc {
             h264.idrPeriod = fps;
             // Every segment and every clip cut starts with the parameter sets it needs.
             h264.set_repeatSPSPPS(1);
+            // BT.709 limited range written into the stream, as the AMF path does, so players
+            // never guess BT.601 and every encoder's clips show the same colours. NVENC also
+            // converts the RGB input with this matrix.
+            let vui = &mut h264.h264VUIParameters;
+            vui.videoSignalTypePresentFlag = 1;
+            vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT::NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+            vui.videoFullRangeFlag = 0;
+            vui.colourDescriptionPresentFlag = 1;
+            vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES::NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+            vui.transferCharacteristics =
+                NV_ENC_VUI_TRANSFER_CHARACTERISTIC::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+            vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS::NV_ENC_VUI_MATRIX_COEFFS_BT709;
 
             let mut init = Zeroed::<NV_ENC_INITIALIZE_PARAMS>::new();
             let i = init.ptr();
@@ -300,11 +312,15 @@ impl NvEnc {
                 "lock bitstream",
                 call!(api, nvEncLockBitstream)(self.session, l),
             )?;
-            let data = std::slice::from_raw_parts(
+            let (ptr, len) = (
                 (*l).bitstreamBufferPtr as *const u8,
                 (*l).bitstreamSizeInBytes as usize,
-            )
-            .to_vec();
+            );
+            let data = if ptr.is_null() {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(ptr, len).to_vec()
+            };
             let keyframe = (*l).pictureType == NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR;
             call!(api, nvEncUnlockBitstream)(self.session, self.bitstream);
             Ok(Packet {

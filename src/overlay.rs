@@ -21,9 +21,9 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon, DrawIconEx, GetSystemMetrics,
     HWND_TOPMOST, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, RegisterClassW, SM_CXICON, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow, ULW_ALPHA,
-    UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::tray::wide;
@@ -78,6 +78,9 @@ impl Overlay {
                 wc.hInstance,
                 null_mut(),
             );
+            // Kept out of clips and screenshots of the desktop. Windows 10 2004+; earlier
+            // versions refuse and the card shows up in them as before.
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             Overlay {
                 hwnd,
                 dc: null_mut(),

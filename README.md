@@ -74,6 +74,7 @@ The video encoder is a separate part of the GPU from the one games draw with. At
 ## Requirements
 
 - Windows 10 version 2004 or later, or Windows 11.
+- Windows 11 gets the most out of it: clips without the yellow capture border, sound recorded from every program without depending on your speakers, and less work on high-refresh screens (Windows 11 24H2).
 - Any GPU. Hardware encoding is tested on AMD (VCN) and NVIDIA (NVENC). Intel Quick Sync uses the same Windows encoder interface but has not been tested yet. Without a hardware encoder, Clipper records at 30 fps on the CPU and uses more memory.
 
 ## How it works
@@ -88,7 +89,7 @@ The video encoder is a separate part of the GPU from the one games draw with. At
 
 ## Build
 
-Requires Rust 1.91 or newer with the MSVC toolchain, and the Windows SDK (for the resource compiler).
+Requires Rust 1.92 or newer with the MSVC toolchain, and the Windows SDK (for the resource compiler).
 
 ```powershell
 cargo build --release

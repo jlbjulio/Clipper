@@ -16,9 +16,10 @@ mod settings;
 mod text;
 mod tray;
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::SYSTEMTIME;
@@ -53,9 +54,13 @@ pub fn log(msg: &str) {
         }
         *last = Some((msg.to_string(), std::time::Instant::now()));
     }
-    if let Some(path) = LOG.get()
-        && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
-    {
+    let Some(path) = LOG.get() else { return };
+    // Weeks without a restart, or errors that alternate and so dodge the repeat filter, must
+    // not fill the disk: past 1 MB the log starts over, keeping the previous one.
+    if fs::metadata(path).is_ok_and(|m| m.len() > 1 << 20) {
+        let _ = fs::rename(path, path.with_file_name("clipper.old.log"));
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{} {msg}", stamp());
     }
 }
@@ -68,6 +73,48 @@ pub fn stamp() -> String {
         "{:04}-{:02}-{:02} {:02}-{:02}-{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     )
+}
+
+/// `path` with `.part` added: where a file is written before it gets its real name.
+pub fn part_path(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".part");
+    p.into()
+}
+
+/// Where a new `<prefix> <stamp>.<ext>` file goes in `dir`: ` (2)`, ` (3)`... is added while
+/// that name is on disk, still being written (`.part`), or already handed out this run, so two
+/// saves in the same second never overwrite each other.
+pub fn unique_path(
+    dir: &Path,
+    prefix: &str,
+    stamp: &str,
+    ext: &str,
+    issued: &mut HashSet<PathBuf>,
+) -> PathBuf {
+    let path = (1..)
+        .map(|n| match n {
+            1 => dir.join(format!("{prefix} {stamp}.{ext}")),
+            n => dir.join(format!("{prefix} {stamp} ({n}).{ext}")),
+        })
+        .find(|p| !p.exists() && !part_path(p).exists() && !issued.contains(p))
+        .unwrap();
+    issued.insert(path.clone());
+    path
+}
+
+/// Writes `path` through its `.part` sibling, which gets the real name only once `write`
+/// succeeded: a full disk or a crash never leaves a broken file under that name.
+pub fn write_through_part<E: From<std::io::Error>>(
+    path: &Path,
+    write: impl FnOnce(&Path) -> Result<(), E>,
+) -> Result<(), E> {
+    let part = part_path(path);
+    let result = write(&part).and_then(|()| Ok(fs::rename(&part, path)?));
+    if result.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    result
 }
 
 /// QPC time in 100 ns units: the clock Windows.Graphics.Capture stamps frames with.
@@ -150,5 +197,23 @@ mod tests {
         assert_eq!(restarts(&args(&["--restarted"])), 1);
         assert_eq!(restarts(&args(&["--restarted", "2"])), 2);
         assert_eq!(restarts(&args(&["--restarted", "junk"])), 1);
+    }
+
+    #[test]
+    fn saves_in_the_same_second_get_their_own_names() {
+        let dir = std::env::temp_dir().join(format!("clipper-test-names-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut issued = HashSet::new();
+        let name = |issued: &mut HashSet<PathBuf>| {
+            let p = unique_path(&dir, "Clip", "2026-10-16 22-05-08", "mp4", issued);
+            p.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        // A clip from an earlier run is on disk; one still being written has only its .part.
+        fs::write(dir.join("Clip 2026-10-16 22-05-08.mp4"), b"old").unwrap();
+        fs::write(dir.join("Clip 2026-10-16 22-05-08 (2).mp4.part"), b"").unwrap();
+        assert_eq!(name(&mut issued), "Clip 2026-10-16 22-05-08 (3).mp4");
+        // Handed out but not written yet: the next save in that second must not reuse it.
+        assert_eq!(name(&mut issued), "Clip 2026-10-16 22-05-08 (4).mp4");
+        fs::remove_dir_all(dir).ok();
     }
 }

@@ -36,8 +36,9 @@ pub struct Params {
     pub bitrate_kbps: u32,
 }
 
-/// What happened to a requested clip, reported back to the tray.
-pub type Outcome = Result<(PathBuf, u64), String>;
+/// What happened to a requested clip, reported back to the tray: its path, size in bytes and
+/// length in `TICKS`.
+pub type Outcome = Result<(PathBuf, u64, i64), String>;
 
 /// A ready encoder: the GPU it runs on, the encoder, its file and the frame duration.
 type Built = (Arc<Gpu>, Encoder, PathBuf, i64);
@@ -79,7 +80,12 @@ struct Segment {
 
 enum Job {
     Finish(Active),
-    Save { end: i64, out: PathBuf },
+    Save {
+        end: i64,
+        out: PathBuf,
+    },
+    /// Answers once the jobs before it are done.
+    Flush(Sender<()>),
 }
 
 /// Records the screen into short MP4 segments on disk and keeps only the last clip's worth,
@@ -164,6 +170,8 @@ impl Recorder {
         } else {
             p.quality.bitrate(w, h, p.fps)
         };
+        // Disk Cleanup can empty %TEMP% while Clipper runs; the next segment recreates the folder.
+        let _ = fs::create_dir_all(&self.dir);
         let enc = Encoder::new(&gpu, &path, w, h, p.fps, bitrate).inspect_err(|_| {
             *self.build_failed.lock().unwrap() = Some(std::time::Instant::now());
             // The sink writer may have created the file before a later step failed.
@@ -325,19 +333,30 @@ impl Recorder {
     }
 
     /// Feeds the segment the audio due up to `now`, on the same clock as the video frames.
-    pub fn pump_audio(&self, now: i64, mixer: &Mixer) {
+    /// Returns true when a gap (sleep, a stalled PC) ended the segment: the caller restarts
+    /// capture so the next segment gets a first frame even on a still screen.
+    pub fn pump_audio(&self, now: i64, mixer: &Mixer) -> bool {
         let mut guard = self.active.lock().unwrap();
-        let Some(a) = guard.as_mut() else { return };
-        let Some(first) = a.first else { return };
+        let Some(a) = guard.as_mut() else {
+            return false;
+        };
+        let Some(first) = a.first else { return false };
         // Frames the encoder finished since the last one went in, before any gap is marked.
         if let Err(e) = a.enc.collect() {
             log(&format!("video encode failed: {e}"));
         }
-        let due = ((now - first).max(0) as i128 * RATE as i128 / TICKS as i128) as u64;
-        if due <= a.audio_sent {
-            return;
+        let Some(frames) = audio_due(first, now, a.audio_sent) else {
+            log("recording resumed after a gap; starting a new segment");
+            let old = guard.take();
+            drop(guard);
+            self.finish(old);
+            return true;
+        };
+        if frames == 0 {
+            return false;
         }
-        let pcm = mixer.take((due - a.audio_sent) as usize);
+        let due = a.audio_sent + frames;
+        let pcm = mixer.take(frames as usize);
         let time = (a.audio_sent as i128 * TICKS as i128 / RATE as i128) as i64;
         a.audio_sent = due;
         // Mark the video gap while the screen is static; 100 ms of slack keeps late frames in order.
@@ -351,7 +370,25 @@ impl Recorder {
         if let Err(e) = a.enc.audio(&pcm, time) {
             log(&format!("audio encode failed: {e}"));
         }
+        false
     }
+
+    /// Returns once every segment handed over so far is finalized and every requested clip is
+    /// written, or after `timeout`.
+    pub fn flush(&self, timeout: std::time::Duration) {
+        let (tx, rx) = mpsc::channel();
+        if self.jobs.send(Job::Flush(tx)).is_ok() {
+            let _ = rx.recv_timeout(timeout);
+        }
+    }
+}
+
+/// Audio frames due at `now` for a segment that started at `first` and has `sent` frames, or
+/// None when more than a second is missing: the PC slept or the pump stalled, and filling that
+/// gap with silence would allocate it all at once (gigabytes after a night) and pad the clip.
+fn audio_due(first: i64, now: i64, sent: u64) -> Option<u64> {
+    let due = ((now - first).max(0) as i128 * RATE as i128 / TICKS as i128) as u64;
+    Some(due.saturating_sub(sent)).filter(|&n| n <= RATE as u64)
 }
 
 fn finisher(rx: Receiver<Job>, clip_secs: &AtomicU64, on_saved: impl Fn(Outcome)) {
@@ -396,15 +433,47 @@ fn finisher(rx: Receiver<Job>, clip_secs: &AtomicU64, on_saved: impl Fn(Outcome)
                 } else {
                     let _ = out.parent().map(fs::create_dir_all);
                     mp4::join(&sources, from, &out)
-                        .and_then(|()| Ok((out.clone(), fs::metadata(&out)?.len())))
+                        .and_then(|length| Ok((out.clone(), fs::metadata(&out)?.len(), length)))
                         .map_err(|e| e.to_string())
                 };
                 match &result {
-                    Ok((p, _)) => log(&format!("clip saved: {}", p.display())),
+                    Ok((p, ..)) => log(&format!("clip saved: {}", p.display())),
                     Err(e) => log(&format!("clip failed: {e}")),
                 }
                 on_saved(result);
             }
+            Job::Flush(done) => {
+                let _ = done.send(());
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_is_pumped_in_small_steps_and_a_long_gap_ends_the_segment() {
+        let start = 1_000 * TICKS;
+        // The usual 20 ms pump.
+        assert_eq!(
+            audio_due(start, start + TICKS / 50, 0),
+            Some(RATE as u64 / 50)
+        );
+        // Nothing new yet.
+        assert_eq!(audio_due(start, start, 0), Some(0));
+        // A night of sleep: never hours of silence in one allocation.
+        let sent = 10 * RATE as u64;
+        assert_eq!(audio_due(start, start + 8 * 3600 * TICKS, sent), None);
+        // Just over a second missing is a gap; a second is not.
+        assert_eq!(
+            audio_due(start, start + 11 * TICKS, sent),
+            Some(RATE as u64)
+        );
+        assert_eq!(
+            audio_due(start, start + 11 * TICKS + TICKS / 50, sent),
+            None
+        );
     }
 }

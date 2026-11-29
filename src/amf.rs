@@ -502,6 +502,7 @@ impl AmfEnc {
             let mut kind = Variant::int(-1);
             let keyframe = (d.get_property)(data, w!("OutputDataType").as_ptr(), &mut kind)
                 == AMF_OK
+                && kind.kind == VARIANT_INT64
                 && kind.value.int == OUTPUT_DATA_TYPE_IDR;
             let time = (d.get_pts)(data);
             let bytes = buffer_bytes(data);

@@ -1,42 +1,45 @@
 //! The tray process: records in the background and reacts to shortcuts, the tray menu and the
 //! settings window.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFStartup};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, POINT};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED, CoInitializeEx,
+    CoUninitialize,
+};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, POINT};
 use windows_sys::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
 };
-use windows_sys::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GUI_INMOVESIZE, GUITHREADINFO, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId, IsWindow,
-    KillTimer, MSG, SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_CONTEXTMENU, WM_HOTKEY, WM_TIMER,
-    WM_USER,
+    KillTimer, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostMessageW,
+    SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_CONTEXTMENU, WM_HOTKEY, WM_TIMER, WM_USER,
 };
 
 use crate::capture::Source;
 use crate::config::{Config, Hotkey};
 use crate::games::Games;
 use crate::overlay::Overlay;
-use crate::recorder::{Outcome, Params, Recorder};
+use crate::recorder::{Outcome, Params, Recorder, TICKS};
 use crate::text::t;
 use crate::tray::{self, Tray, wide};
-use crate::{audio, capture, hotkeys, log, now_ticks, stamp};
+use crate::{audio, capture, hotkeys, log, now_ticks, stamp, unique_path};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
@@ -66,30 +69,32 @@ enum Saved {
     Shot(Result<PathBuf, String>),
 }
 
-fn post_saved(hwnd: usize, saved: Saved) {
-    let ptr = Box::into_raw(Box::new(saved)) as isize;
-    unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd as _, tray::WM_SAVED, 0, ptr)
-    };
-}
-
-fn shell_open(file: &str, args: Option<&str>) {
-    let args = args.map(wide);
-    unsafe {
-        ShellExecuteW(
-            null_mut(),
-            wide("open").as_ptr(),
-            wide(file).as_ptr(),
-            args.as_ref().map_or(null_mut(), |a| a.as_ptr()),
-            null_mut(),
-            SW_SHOWNORMAL,
-        )
-    };
+/// Hands a result to the tray thread. The message only wakes it: results travel in-process, so
+/// a WM_SAVED from another program carries nothing.
+fn post_saved(tx: &Sender<Saved>, hwnd: usize, saved: Saved) {
+    if tx.send(saved).is_ok() {
+        unsafe { PostMessageW(hwnd as _, tray::WM_SAVED, 0, 0) };
+    }
 }
 
 fn open_folder(dir: &Path) {
     let _ = fs::create_dir_all(dir);
-    shell_open(&dir.display().to_string(), None);
+    let dir = wide(&dir.display().to_string());
+    // ShellExecute wants a single-threaded apartment; the tray thread is multithreaded.
+    thread::spawn(move || unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+        ShellExecuteW(
+            null_mut(),
+            wide("open").as_ptr(),
+            dir.as_ptr(),
+            null_mut(),
+            null_mut(),
+            SW_SHOWNORMAL,
+        );
+        if com {
+            CoUninitialize();
+        }
+    });
 }
 
 pub fn open_settings() {
@@ -177,8 +182,7 @@ fn hold_focus() -> bool {
         ) {
             return true;
         }
-        let mut pid = 0;
-        let thread = GetWindowThreadProcessId(fg, &mut pid);
+        let thread = GetWindowThreadProcessId(fg, null_mut());
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as u32,
             ..std::mem::zeroed()
@@ -186,16 +190,7 @@ fn hold_focus() -> bool {
         if GetGUIThreadInfo(thread, &mut gui) != 0 && gui.flags & GUI_INMOVESIZE != 0 {
             return true;
         }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return false;
-        }
-        let mut buf = [0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len) != 0;
-        CloseHandle(process);
-        ok && env::current_exe()
-            .is_ok_and(|me| Path::new(&String::from_utf16_lossy(&buf[..len as usize])) == me)
+        tray::window_exe(fg).is_some_and(|exe| env::current_exe().is_ok_and(|me| exe == me))
     }
 }
 
@@ -243,6 +238,19 @@ struct App {
     mode: Option<(u32, u32)>,
     /// A GPU that could not be opened; not retried until the user picks another in settings.
     failed_gpu: Option<String>,
+    /// The PC is asleep: nothing records until it wakes.
+    asleep: bool,
+    /// Finished clips and screenshots, announced by WM_SAVED.
+    saved_tx: Sender<Saved>,
+    saved_rx: Receiver<Saved>,
+    /// Screenshots still being written.
+    pending_shots: usize,
+    /// File names handed out this run, so saves in the same second get distinct ones.
+    issued: HashSet<PathBuf>,
+    /// The replay buffer's folder.
+    segs: PathBuf,
+    /// Quit was chosen and pending saves are done: the message loop ends.
+    quit: bool,
 }
 
 impl App {
@@ -379,6 +387,11 @@ impl App {
         for (i, key) in keys.into_iter().enumerate() {
             let id = i as i32 + 1;
             unsafe { UnregisterHotKey(self.tray.hwnd, id) };
+            // A shortcut set twice in config.ini stays with the first action; the hook must not
+            // take it for the second.
+            if keys[..i].contains(&key) {
+                continue;
+            }
             let registered = self.keys_on
                 && key.is_set()
                 && unsafe { RegisterHotKey(self.tray.hwnd, id, key.mods | MOD_NOREPEAT, key.vk) }
@@ -396,7 +409,8 @@ impl App {
 
     /// Updates the tray icon and the status line the settings window shows.
     fn publish(&mut self) {
-        let recording = !self.paused && self.session.is_some();
+        let recording = !self.halted() && self.session.is_some();
+        self.mixer.set_recording(recording);
         let device = match self.target {
             Target::Monitor(m) => capture::monitors()
                 .into_iter()
@@ -453,7 +467,7 @@ impl App {
         self.games.set_added(&self.cfg.extra_games);
         let (target, game) = self.want();
         // New parameters start a new segment, which needs a fresh session to get its first frame.
-        if !self.paused
+        if !self.halted()
             && (params_changed
                 || old.cursor != self.cfg.cursor
                 || old.gpu != self.cfg.gpu
@@ -465,32 +479,100 @@ impl App {
         self.publish();
     }
 
+    /// Paused by the user, or the PC is asleep.
+    fn halted(&self) -> bool {
+        self.paused || self.asleep
+    }
+
     fn save_clip(&mut self) {
-        let name = format!("Clip {}.mp4", stamp());
-        self.rec.save(now_ticks(), self.cfg.clips_dir.join(name));
-        if !self.paused && self.target != Target::Idle {
+        let path = unique_path(
+            &self.cfg.clips_dir,
+            "Clip",
+            &stamp(),
+            "mp4",
+            &mut self.issued,
+        );
+        self.rec.save(now_ticks(), path);
+        if !self.halted() && self.target != Target::Idle {
             // A fresh session hands the new segment the current image even if nothing moves.
             self.begin();
         }
     }
 
-    fn screenshot(&self) {
-        let (gpu, monitor, hwnd) = (
+    fn screenshot(&mut self) {
+        let (gpu, monitor, hwnd, tx) = (
             self.gpu.clone(),
             target_monitor(&self.cfg, self.fallback),
             self.tray.hwnd as usize,
+            self.saved_tx.clone(),
         );
-        let path = self
-            .cfg
-            .shots_dir
-            .join(format!("Screenshot {}.png", stamp()));
+        let path = unique_path(
+            &self.cfg.shots_dir,
+            "Screenshot",
+            &stamp(),
+            "png",
+            &mut self.issued,
+        );
+        self.pending_shots += 1;
         thread::spawn(move || {
+            let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
             let _ = fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
             let result = capture::screenshot(&gpu, HMONITOR(monitor as _), &path)
                 .map(|()| path)
                 .map_err(|e| e.to_string());
-            post_saved(hwnd, Saved::Shot(result));
+            if com {
+                unsafe { CoUninitialize() };
+            }
+            post_saved(&tx, hwnd, Saved::Shot(result));
         });
+    }
+
+    /// Stops recording before the PC sleeps and starts again when it wakes. Windows ends every
+    /// capture session over sleep, and the hours in between are no part of any clip.
+    fn power(&mut self, event: u32) {
+        match event {
+            PBT_APMSUSPEND if !self.asleep => {
+                self.asleep = true;
+                drop(self.session.take());
+                self.rec.stop();
+                log("going to sleep; recording stopped");
+            }
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND if self.asleep => {
+                self.asleep = false;
+                log("woke up");
+                if !self.paused {
+                    self.fallback = fallback_monitor(&self.cfg);
+                    let (target, game) = self.want();
+                    self.switch(target, game);
+                }
+            }
+            _ => return,
+        }
+        self.publish();
+    }
+
+    /// Ends recording for Quit: clips already asked for are still written and screenshots
+    /// finish, then the replay buffer is deleted and the message loop ends.
+    fn quit(&mut self) {
+        log("quitting");
+        drop(self.session.take());
+        self.rec.stop();
+        self.mixer.set_recording(false);
+        // A broken driver must not keep Clipper from quitting.
+        self.rec.flush(Duration::from_secs(30));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.pending_shots > 0 {
+            match self
+                .saved_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(Saved::Shot(_)) => self.pending_shots -= 1,
+                Ok(Saved::Clip(_)) => {}
+                Err(_) => break,
+            }
+        }
+        let _ = fs::remove_dir_all(&self.segs);
+        self.quit = true;
     }
 
     fn toggle_pause(&mut self) {
@@ -512,9 +594,12 @@ impl App {
             Saved::Clip(r) => (
                 t().clip_saved,
                 t().clip_failed,
-                r.map(|(p, bytes)| (p, Some(bytes))),
+                r.map(|(p, bytes, length)| (p, Some((bytes, length)))),
             ),
-            Saved::Shot(r) => (t().shot_saved, t().shot_failed, r.map(|p| (p, None))),
+            Saved::Shot(r) => {
+                self.pending_shots = self.pending_shots.saturating_sub(1);
+                (t().shot_saved, t().shot_failed, r.map(|p| (p, None)))
+            }
         };
         // Shown on the monitor in use, where the player is looking.
         let monitor = target_monitor(&self.cfg, self.fallback);
@@ -525,8 +610,13 @@ impl App {
                         .parent()
                         .and_then(|p| p.file_name())
                         .map(|n| n.to_string_lossy().into_owned());
+                    // The clip's real length: shorter than the setting right after a start.
                     let detail = match bytes {
-                        Some(b) => format!("{} s · {:.0} MB", self.cfg.clip_secs, b as f64 / 1e6),
+                        Some((b, length)) => format!(
+                            "{} s · {:.0} MB",
+                            (length + TICKS / 2) / TICKS,
+                            b as f64 / 1e6
+                        ),
                         None => folder.unwrap_or_default(),
                     };
                     self.overlay.show(monitor, ok_title, &detail);
@@ -550,7 +640,7 @@ impl App {
         }
     }
 
-    fn menu(&mut self) {
+    fn menu(&mut self, anchor: isize) {
         let tx = t();
         let label = |s: &str, k: Hotkey| {
             if k.is_set() {
@@ -577,24 +667,20 @@ impl App {
             (MENU_SETTINGS, tx.settings.to_string(), true),
             (MENU_QUIT, tx.quit.to_string(), true),
         ];
-        match self.tray.menu(&items) {
+        match self.tray.menu(anchor, &items) {
             MENU_CLIP => self.save_clip(),
             MENU_SHOT => self.screenshot(),
             MENU_PAUSE => self.toggle_pause(),
             MENU_CLIPS => open_folder(&self.cfg.clips_dir),
             MENU_SHOTS => open_folder(&self.cfg.shots_dir),
             MENU_SETTINGS => open_settings(),
-            MENU_QUIT => {
-                // Encoders may still hold the newest segment; whatever cannot be deleted now goes on the next start.
-                let _ = fs::remove_dir_all(env::temp_dir().join("Clipper"));
-                std::process::exit(0)
-            }
+            MENU_QUIT => self.quit(),
             _ => {}
         }
     }
 
     fn tick(&mut self) {
-        if self.paused {
+        if self.halted() {
             return;
         }
         // A new target must hold for two ticks (~1 s): a quick Alt+Tab or a glance at another
@@ -675,7 +761,10 @@ pub fn run() {
     }
     let segs = env::temp_dir().join("Clipper");
     let _ = fs::remove_dir_all(&segs);
-    fs::create_dir_all(&segs).expect("cannot create the segment folder");
+    // Not fatal: every new segment tries again, and until one can be written clips report it.
+    if let Err(e) = fs::create_dir_all(&segs) {
+        log(&format!("cannot create {}: {e}", segs.display()));
+    }
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -698,15 +787,19 @@ pub fn run() {
         &cfg.mic_device,
     );
     audio::spawn(mixer.clone());
-    let rec = Recorder::new(gpu.clone(), segs, params(&cfg), move |outcome| {
-        post_saved(hwnd, Saved::Clip(outcome))
+    let (saved_tx, saved_rx) = mpsc::channel();
+    let tx = saved_tx.clone();
+    let rec = Recorder::new(gpu.clone(), segs.clone(), params(&cfg), move |outcome| {
+        post_saved(&tx, hwnd, Saved::Clip(outcome))
     });
     {
         let (rec, mixer) = (rec.clone(), mixer.clone());
         thread::spawn(move || {
             loop {
                 thread::sleep(Duration::from_millis(20));
-                rec.pump_audio(now_ticks(), &mixer);
+                if rec.pump_audio(now_ticks(), &mixer) {
+                    unsafe { PostMessageW(hwnd as _, tray::WM_RESTART, 0, 0) };
+                }
             }
         });
     }
@@ -733,6 +826,13 @@ pub fn run() {
         overlay: Overlay::new(),
         mode: None,
         failed_gpu: None,
+        asleep: false,
+        saved_tx,
+        saved_rx,
+        pending_shots: 0,
+        issued: HashSet::new(),
+        segs,
+        quit: false,
     };
     set_autostart(app.cfg.autostart);
     hotkeys::start(app.tray.hwnd as usize);
@@ -773,12 +873,19 @@ pub fn run() {
             },
             tray::WM_TRAY => match msg.wParam {
                 NIN_SELECT | NIN_KEYSELECT => open_settings(),
-                x if x == WM_CONTEXTMENU as usize => app.menu(),
+                x if x == WM_CONTEXTMENU as usize => app.menu(msg.lParam),
                 _ => {}
             },
             tray::WM_SAVED => {
-                let saved = unsafe { Box::from_raw(msg.lParam as *mut Saved) };
-                app.saved(*saved);
+                while let Ok(saved) = app.saved_rx.try_recv() {
+                    app.saved(saved);
+                }
+            }
+            tray::WM_POWER => app.power(msg.wParam as u32),
+            tray::WM_RESTART => {
+                if !app.halted() && app.target != Target::Idle {
+                    app.begin();
+                }
             }
             tray::WM_RELOAD => app.apply(Config::load()),
             tray::WM_KEYS_OFF | tray::WM_KEYS_ON => {
@@ -800,6 +907,10 @@ pub fn run() {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             },
+        }
+        if app.quit {
+            // Dropping the app removes the tray icon.
+            break;
         }
     }
 }

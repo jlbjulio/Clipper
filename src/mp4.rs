@@ -323,8 +323,9 @@ struct OutTrack {
     start: i64,
 }
 
-/// Writes the part of `sources` from `from` (shared clock) onward as one MP4.
-pub fn join(sources: &[Source], from: i64, out: &Path) -> io::Result<()> {
+/// Writes the part of `sources` from `from` (shared clock) onward as one MP4 and returns its
+/// length in `TICKS`.
+pub fn join(sources: &[Source], from: i64, out: &Path) -> io::Result<i64> {
     let parsed: Vec<Vec<Track>> = sources
         .iter()
         .map(|s| read(&s.path))
@@ -442,7 +443,15 @@ pub fn join(sources: &[Source], from: i64, out: &Path) -> io::Result<()> {
             outs.push(o);
         }
     }
-    write(sources, &outs, out)
+    let length = outs
+        .iter()
+        .map(|t| {
+            let (delay, _, visible) = shown(t);
+            ((delay + visible) as i128 * TICKS as i128 / t.timescale as i128) as i64
+        })
+        .max()
+        .unwrap_or(0);
+    write(sources, &outs, out).map(|()| length)
 }
 
 fn put_box(out: &mut Vec<u8>, kind: &[u8; 4], body: impl FnOnce(&mut Vec<u8>)) {
@@ -687,32 +696,35 @@ fn write(sources: &[Source], tracks: &[OutTrack], out: &Path) -> io::Result<()> 
     let moov_len = moov(tracks, &place(0), wide).len() as u64;
     let base = FTYP.len() as u64 + moov_len + header;
     let moov = moov(tracks, &place(base), wide);
-
-    let mut w = BufWriter::with_capacity(1 << 20, File::create(out)?);
-    w.write_all(FTYP)?;
-    w.write_all(&moov)?;
-    if header == 16 {
-        w.write_all(&1u32.to_be_bytes())?;
-        w.write_all(b"mdat")?;
-        w.write_all(&(payload + 16).to_be_bytes())?;
-    } else {
-        w.write_all(&(payload as u32 + 8).to_be_bytes())?;
-        w.write_all(b"mdat")?;
-    }
-    let mut files: Vec<File> = sources
-        .iter()
-        .map(|s| File::open(&s.path))
-        .collect::<io::Result<_>>()?;
-    let mut buf = Vec::new();
-    for &(t, i) in &order {
-        let s = &tracks[t].samples[i];
-        buf.resize(s.size as usize, 0);
-        let f = &mut files[s.src];
-        f.seek(SeekFrom::Start(s.offset))?;
-        f.read_exact(&mut buf)?;
-        w.write_all(&buf)?;
-    }
-    w.flush()
+    crate::write_through_part(out, |part| -> io::Result<()> {
+        let mut w = BufWriter::with_capacity(1 << 20, File::create(part)?);
+        w.write_all(FTYP)?;
+        w.write_all(&moov)?;
+        if header == 16 {
+            w.write_all(&1u32.to_be_bytes())?;
+            w.write_all(b"mdat")?;
+            w.write_all(&(payload + 16).to_be_bytes())?;
+        } else {
+            w.write_all(&(payload as u32 + 8).to_be_bytes())?;
+            w.write_all(b"mdat")?;
+        }
+        let mut files: Vec<File> = sources
+            .iter()
+            .map(|s| File::open(&s.path))
+            .collect::<io::Result<_>>()?;
+        let mut buf = Vec::new();
+        for &(t, i) in &order {
+            let s = &tracks[t].samples[i];
+            buf.resize(s.size as usize, 0);
+            let f = &mut files[s.src];
+            f.seek(SeekFrom::Start(s.offset))?;
+            f.read_exact(&mut buf)?;
+            w.write_all(&buf)?;
+        }
+        w.flush()?;
+        // On disk before it takes the clip's name, so a power cut cannot leave an empty clip.
+        w.get_ref().sync_all()
+    })
 }
 
 #[cfg(test)]
@@ -855,7 +867,11 @@ mod tests {
             },
         ];
         // Ask for everything after 12.5 s: the clip must open on the 12 s keyframe.
-        join(&sources, 12 * TICKS + TICKS / 2, &out).unwrap();
+        let length = join(&sources, 12 * TICKS + TICKS / 2, &out).unwrap();
+        assert!(
+            (length - (7 * TICKS + TICKS / 2)).abs() < TICKS / 30,
+            "the reported length is the 7.5 s shown: {length}"
+        );
 
         let tracks = read(&out).unwrap();
         let v = tracks.iter().find(|t| t.kind == Kind::Video).unwrap();
@@ -936,6 +952,48 @@ mod tests {
             end(v),
             end(au)
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_failed_save_leaves_no_file_behind() {
+        let dir = temp_dir("partial");
+        let seg = segment(&dir, "a", 600, 469, 1);
+        let out = dir.join("clip.mp4");
+        let sources = [Source {
+            path: seg.clone(),
+            start: 0,
+        }];
+        // The segment vanishes between reading its index and copying its samples, as when
+        // %TEMP% is cleaned or the disk fills mid-write.
+        let parsed = read(&seg).unwrap();
+        let tracks: Vec<OutTrack> = parsed
+            .iter()
+            .map(|t| OutTrack {
+                kind: t.kind,
+                timescale: t.timescale,
+                entries: vec![t.entry.clone()],
+                samples: t
+                    .samples
+                    .iter()
+                    .map(|s| Placed {
+                        src: 0,
+                        offset: s.offset,
+                        size: s.size,
+                        dts: s.dts,
+                        cts: s.cts,
+                        sync: s.sync,
+                        entry: 1,
+                    })
+                    .collect(),
+                last_duration: 1000,
+                start: 0,
+            })
+            .collect();
+        std::fs::remove_file(&seg).unwrap();
+        assert!(write(&sources, &tracks, &out).is_err());
+        assert!(!out.exists(), "no broken clip under the final name");
+        assert!(!crate::part_path(&out).exists(), "no leftover .part");
         std::fs::remove_dir_all(dir).ok();
     }
 
