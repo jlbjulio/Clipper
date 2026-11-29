@@ -2,10 +2,8 @@
 //! 16-bit float (scRGB) picture into the SDR picture clips and screenshots record. An SDR
 //! monitor never comes here: its 8-bit picture is recorded as it is.
 //!
-//! The curve leaves everything up to SDR white alone, so the desktop, overlays and SDR games
-//! look exactly as on an SDR screen. Highlights above it keep their hue and fade toward white
-//! (a Reinhard curve on the excess) instead of each channel clipping on its own, which turns
-//! bright colours into the wrong, flat ones.
+//! A shoulder starts just below SDR white to leave room for highlight detail. Scaling the
+//! channels together keeps their hue, then bright highlights gradually lose saturation.
 
 use std::sync::OnceLock;
 
@@ -27,8 +25,7 @@ use windows_sys::Win32::Devices::Display::{
 
 use crate::capture::{Gpu, texture};
 
-/// How fast highlights fade toward white: halfway at twice SDR white.
-const SHOULDER: f32 = 1.0;
+const KNEE: f32 = 0.875;
 
 /// The tone curve on linear BT.709 light where 1.0 is SDR white: the reference the shader's
 /// tests check it against.
@@ -36,11 +33,13 @@ const SHOULDER: f32 = 1.0;
 pub fn tone([r, g, b]: [f32; 3]) -> [f32; 3] {
     let c = [r.max(0.0), g.max(0.0), b.max(0.0)];
     let m = c[0].max(c[1]).max(c[2]);
-    if m <= 1.0 {
+    if m <= KNEE {
         return c;
     }
-    let fade = (m - 1.0) / (m - 1.0 + SHOULDER);
-    c.map(|v| v / m + (1.0 - v / m) * fade)
+    let headroom = 1.0 - KNEE;
+    let peak = 1.0 - headroom * headroom / (headroom + m - KNEE);
+    let fade = 1.0 - 1.0 / m.max(1.0);
+    c.map(|v| peak * (v / m + (1.0 - v / m) * fade))
 }
 
 /// sRGB's transfer function, linear light to the encoded value.
@@ -65,9 +64,11 @@ float4 vs(uint id : SV_VertexID) : SV_Position {
 float4 ps(float4 pos : SV_Position) : SV_Target {
     float3 c = max(frame.Load(int3(pos.xy, 0)).rgb / white, 0);
     float m = max(c.r, max(c.g, c.b));
-    if (m > 1) {
-        float fade = (m - 1) / (m - 1 + SHOULDER);
-        c = c / m + (1 - c / m) * fade;
+    if (m > KNEE) {
+        float headroom = 1 - KNEE;
+        float peak = 1 - headroom * headroom / (headroom + m - KNEE);
+        float fade = 1 - 1 / max(m, 1);
+        c = peak * lerp(c / m, 1, fade);
     }
     c = c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1 / 2.4) - 0.055;
     return float4(c, 1);
@@ -81,7 +82,7 @@ type Shaders = (Vec<u8>, Vec<u8>);
 fn shaders() -> Result<&'static Shaders, String> {
     static CODE: OnceLock<Result<Shaders, String>> = OnceLock::new();
     CODE.get_or_init(|| {
-        let source = SHADER.replace("SHOULDER", &format!("{SHOULDER:.1}"));
+        let source = SHADER.replace("KNEE", &KNEE.to_string());
         Ok((
             compile(&source, s!("vs"), s!("vs_4_0"))?,
             compile(&source, s!("ps"), s!("ps_4_0"))?,
@@ -125,6 +126,7 @@ fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>, String>
 pub struct Tonemap {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
+    multithread: ID3D11Multithread,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     constants: ID3D11Buffer,
@@ -172,6 +174,7 @@ impl Tonemap {
         Ok(Self {
             device: gpu.device.clone(),
             ctx: gpu.ctx.clone(),
+            multithread: gpu.device.cast().map_err(e("multithread protection"))?,
             vs: vs.ok_or("no vertex shader")?,
             ps: ps.ok_or("no pixel shader")?,
             constants: constants.ok_or("no constants")?,
@@ -233,6 +236,8 @@ impl Tonemap {
                 .CreateShaderResourceView(&input, None, Some(&mut srv))
                 .map_err(e("frame view"))?;
             let ctx = &self.ctx;
+            // A screenshot and the recording can draw on the same immediate context.
+            self.multithread.Enter();
             ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.IASetInputLayout(None);
             ctx.VSSetShader(&self.vs, None);
@@ -250,6 +255,7 @@ impl Tonemap {
             // Unbound, so the converter and screenshots may read the picture.
             ctx.OMSetRenderTargets(None, None);
             ctx.PSSetShaderResources(0, Some(&[None]));
+            self.multithread.Leave();
         }
         Ok(out)
     }
@@ -278,12 +284,12 @@ fn hdr_on(monitor: HMONITOR) -> bool {
 }
 
 /// For a monitor Windows drives in HDR, the brightness it gives SDR white (the "SDR content
-/// brightness" setting) in scRGB units, where 1.0 is 80 nits. `None` for an SDR monitor, or
-/// when Windows does not say.
+/// brightness" setting) in scRGB units, where 1.0 is 80 nits.
 pub fn sdr_white(monitor: HMONITOR) -> Option<f32> {
-    if !hdr_on(monitor) {
-        return None;
-    }
+    hdr_on(monitor).then(|| query_white(monitor).unwrap_or(1.0))
+}
+
+fn query_white(monitor: HMONITOR) -> Option<f32> {
     let name = gdi_name(monitor)?;
     unsafe {
         let (mut paths, mut modes) = (0u32, 0u32);
@@ -339,16 +345,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sdr_white_stays_white_and_nothing_below_it_changes() {
-        assert_eq!(tone([1.0, 1.0, 1.0]), [1.0, 1.0, 1.0]);
+    fn the_hdr_shoulder_keeps_neutral_highlight_detail() {
+        let white = tone([1.0; 3])[0];
+        let bright = tone([2.0; 3])[0];
+        let brightest = tone([4.0; 3])[0];
+        assert!(white < bright && bright < brightest && brightest < 1.0);
+    }
+
+    #[test]
+    fn the_shoulder_joins_the_unchanged_midtone_curve() {
         for c in [
-            [0.5, 0.2, 0.9],
+            [0.5, 0.2, KNEE],
             [0.0, 0.0, 0.0],
-            [1.0, 0.3, 0.0],
-            [0.01, 0.99, 0.5],
+            [0.8, 0.3, 0.0],
+            [0.01, 0.75, 0.5],
         ] {
-            assert_eq!(tone(c), c, "no clipping or shift below white");
+            assert_eq!(tone(c), c);
         }
+        let step = 0.001;
+        let slope = (tone([KNEE + step; 3])[0] - KNEE) / step;
+        assert!((slope - 1.0).abs() < 0.01);
         // scRGB has negative values for colours outside BT.709; they clamp to its edge.
         assert_eq!(tone([-0.1, 0.5, 0.2]), [0.0, 0.5, 0.2]);
         assert_eq!((srgb(1.0) * 255.0).round(), 255.0);
@@ -373,10 +389,10 @@ mod tests {
             assert!(now[0] >= now[1] && now[1] >= now[2]);
             last = now;
         }
-        // Continuous at white, halfway to white at twice SDR white, nearly white far above.
+        // Continuous at white, nearly white far above.
         let just_above = tone([1.001, 0.6, 0.1]);
-        assert!((just_above[1] - 0.6).abs() < 0.01);
-        assert!((tone([2.0, 0.0, 0.0])[1] - 0.5).abs() < 1e-6);
+        assert!((just_above[1] - tone([1.0, 0.6, 0.1])[1]).abs() < 0.001);
+        assert!((tone([2.0, 0.0, 0.0])[1] - 0.5).abs() < 0.01);
         assert!(tone([100.0, 0.0, 0.0])[1] > 0.98);
     }
 

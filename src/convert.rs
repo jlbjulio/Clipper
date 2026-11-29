@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::Interface;
 
-use crate::capture::{Gpu, bgra_texture, copy_picture, nv12_texture};
+use crate::capture::{Gpu, bgra_texture, copy_picture, nv12_texture, read_back, staging_copy};
 use crate::config::Codec;
 
 /// Converted frames waiting for, or being read by, the encoder thread. A capture that finds all
@@ -50,9 +50,9 @@ pub fn canvas(size: (u32, u32), codec: Codec) -> (u32, u32) {
 pub fn fit(src: (u32, u32), dst: (u32, u32)) -> RECT {
     let (sw, sh, dw, dh) = (src.0 as u64, src.1 as u64, dst.0 as u64, dst.1 as u64);
     let (w, h) = if sw * dh > sh * dw {
-        (dw, (sh * dw / sw) & !1)
+        (dw, ((sh * dw / sw) & !1).max(2))
     } else {
-        ((sw * dh / sh) & !1, dh)
+        (((sw * dh / sh) & !1).max(2), dh)
     };
     let (x, y) = (((dw - w) / 2) & !1, ((dh - h) / 2) & !1);
     RECT {
@@ -79,6 +79,7 @@ pub struct Converter {
     /// BGRA picture and the CPU converts it (see `bgra_to_nv12`).
     video: Option<(ID3D11VideoDevice, ID3D11VideoContext1)>,
     processor: Option<Processor>,
+    scaled: Vec<u8>,
 }
 
 // The device is multithread-protected; the converter is used by one capture callback at a time.
@@ -105,6 +106,7 @@ impl Converter {
             slots,
             video,
             processor: None,
+            scaled: Vec::new(),
         })
     }
 
@@ -121,9 +123,24 @@ impl Converter {
         slot: usize,
     ) -> Result<(), String> {
         let Some((device, ctx)) = self.video.clone() else {
-            // shortcut: the software renderer crops a picture larger than the recording instead
-            // of scaling it; scale on the CPU if anyone records without a GPU at mixed sizes.
-            copy_picture(&self.gpu, &self.slots[slot], 0, src, picture.0, picture.1);
+            let dst = &self.slots[slot];
+            if picture.0 > self.size.0 || picture.1 > self.size.1 {
+                let src = staging_copy(&self.gpu, src).map_err(|e| e.to_string())?;
+                let (pixels, width, _) = read_back(&self.gpu, &src).map_err(|e| e.to_string())?;
+                shrink_bgra(&pixels, width, picture, self.size, &mut self.scaled);
+                unsafe {
+                    self.gpu.ctx.UpdateSubresource(
+                        dst,
+                        0,
+                        None,
+                        self.scaled.as_ptr().cast(),
+                        self.size.0 * 4,
+                        0,
+                    );
+                }
+            } else {
+                copy_picture(&self.gpu, dst, 0, src, picture.0, picture.1);
+            }
             return Ok(());
         };
         let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -252,6 +269,24 @@ impl Converter {
     }
 }
 
+/// The software renderer lacks a video processor. Fit an oversized picture before encoding it.
+fn shrink_bgra(src: &[u8], width: u32, picture: (u32, u32), size: (u32, u32), out: &mut Vec<u8>) {
+    let rect = fit(picture, size);
+    let (w, h) = (
+        (rect.right - rect.left) as u32,
+        (rect.bottom - rect.top) as u32,
+    );
+    out.clear();
+    out.resize((size.0 * size.1 * 4) as usize, 0);
+    for y in 0..h {
+        for x in 0..w {
+            let from = ((y * picture.1 / h * width + x * picture.0 / w) * 4) as usize;
+            let to = (((y + rect.top as u32) * size.0 + x + rect.left as u32) * 4) as usize;
+            out[to..to + 4].copy_from_slice(&src[from..from + 4]);
+        }
+    }
+}
+
 /// BT.709 limited-range NV12 from top-down BGRA rows (`pitch` bytes apart), for the software
 /// renderer, which has no video processor. `w` and `h` are even.
 pub fn bgra_to_nv12(src: &[u8], pitch: usize, w: usize, h: usize, out: &mut Vec<u8>) {
@@ -305,6 +340,7 @@ mod tests {
     fn the_recording_size_is_even_and_within_the_codecs_limits() {
         assert_eq!(canvas((1921, 1081), Codec::H264), (1920, 1080));
         assert_eq!(canvas((5120, 1440), Codec::H264), (4096, 1152));
+        assert_eq!(canvas((8192, 2), Codec::H264), (4096, 2));
         assert_eq!(canvas((3840, 2160), Codec::H264), (3840, 2160));
         // A tall 4K portrait monitor fits by height.
         assert_eq!(canvas((2160, 3840), Codec::H264), (1296, 2304));

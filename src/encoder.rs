@@ -141,7 +141,8 @@ fn candidates(software: bool, vendor: u32, caps: &Caps, wanted: Codec) -> Vec<Ch
 /// Most failures pass (a display mode change, a driver reset), so each is tried again after a
 /// while, longer each time; on this PC NVIDIA's Media Foundation encoder never starts
 /// (E_UNEXPECTED), and retrying it every second would never record.
-struct Failures(Vec<(Choice, Instant, u32)>);
+#[derive(Default)]
+pub(crate) struct Failures(Vec<(Choice, Instant, u32)>);
 
 /// How long an encoder that failed `strikes` times in a row is left alone: 1 to 16 minutes.
 fn backoff(strikes: u32) -> Duration {
@@ -176,33 +177,37 @@ impl Failures {
     }
 }
 
-static FAILURES: Mutex<Failures> = Mutex::new(Failures(Vec::new()));
-
 /// Counts a failure of `choice` against it.
-pub fn failed(choice: Choice) {
-    FAILURES.lock().unwrap().failed(choice, Instant::now());
-}
-
-/// A new device starts with every encoder trusted again: the failures were the old device's.
-pub fn forget_failures() {
-    FAILURES.lock().unwrap().0.clear();
+fn failed(gpu: &Gpu, choice: Choice) {
+    if !gpu.check_removed(None) {
+        gpu.encoder_failures
+            .lock()
+            .unwrap()
+            .failed(choice, Instant::now());
+    }
 }
 
 /// The encoder a new recording on `gpu` uses for the `wanted` format.
 pub fn choose(gpu: &Gpu, wanted: Codec) -> Choice {
-    static NOTED: Mutex<Option<(String, Codec)>> = Mutex::new(None);
+    static NOTED: Mutex<Vec<(String, Codec)>> = Mutex::new(Vec::new());
     let list = candidates(gpu.software, gpu.vendor, &caps(gpu), wanted);
     if !list.iter().any(|&(_, c)| c == wanted) {
         let mut noted = NOTED.lock().unwrap();
-        if noted.as_ref() != Some(&(gpu.name.clone(), wanted)) {
+        if !noted
+            .iter()
+            .any(|(name, codec)| name == &gpu.name && *codec == wanted)
+        {
             log(&format!(
                 "{} has no {wanted:?} encoder; recording H.264",
                 gpu.name
             ));
-            *noted = Some((gpu.name.clone(), wanted));
+            noted.push((gpu.name.clone(), wanted));
         }
     }
-    FAILURES.lock().unwrap().pick(&list, Instant::now())
+    gpu.encoder_failures
+        .lock()
+        .unwrap()
+        .pick(&list, Instant::now())
 }
 
 /// Starts a `width` x `height` encoder for `choice`, reading the converter's `slots`. A
@@ -237,9 +242,13 @@ pub fn video(
         }
     };
     match started {
-        Ok(inner) => Ok(Box::new(Tracked { inner, choice })),
+        Ok(inner) => Ok(Box::new(Tracked {
+            inner,
+            choice,
+            gpu: gpu.clone(),
+        })),
         Err(e) => {
-            failed(choice);
+            failed(gpu, choice);
             Err(e)
         }
     }
@@ -249,11 +258,12 @@ pub fn video(
 struct Tracked {
     inner: Box<dyn VideoEncoder>,
     choice: Choice,
+    gpu: Arc<Gpu>,
 }
 
 impl Tracked {
     fn track<T>(&self, r: Result<T>) -> Result<T> {
-        r.inspect_err(|_| failed(self.choice))
+        r.inspect_err(|_| failed(&self.gpu, self.choice))
     }
 }
 
@@ -267,7 +277,10 @@ impl VideoEncoder for Tracked {
         self.track(r)
     }
     fn drain(&mut self) -> Result<Vec<Packet>> {
-        self.inner.drain()
+        let r = self.inner.drain();
+        r.inspect_err(|_| {
+            self.gpu.check_removed(None);
+        })
     }
     fn header(&self) -> Option<Vec<u8>> {
         self.inner.header()

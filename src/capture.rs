@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
+use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use windows::Foundation::TypedEventHandler;
@@ -25,8 +25,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
-    IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter, IDXGIAdapter1,
+    IDXGIDevice, IDXGIFactory1, IDXGIFactory6,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
@@ -43,7 +44,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::core::BOOL;
-use windows::core::{HSTRING, Interface, Result, s, w};
+use windows::core::{HRESULT, HSTRING, Interface, Result, s, w};
 
 /// One D3D11 device shared by capture and encoding, so frames never leave the GPU.
 pub struct Gpu {
@@ -58,6 +59,8 @@ pub struct Gpu {
     pub software: bool,
     /// What its encoders can do, probed on first use (see `encoder::caps`).
     pub caps: OnceLock<crate::encoder::Caps>,
+    pub(crate) encoder_failures: Mutex<crate::encoder::Failures>,
+    lost: AtomicBool,
 }
 
 // The device is multithread-protected and Media Foundation objects are free-threaded.
@@ -189,6 +192,8 @@ impl Gpu {
                 vendor,
                 software,
                 caps: OnceLock::new(),
+                encoder_failures: Mutex::default(),
+                lost: AtomicBool::new(false),
             })
         }
     }
@@ -196,7 +201,24 @@ impl Gpu {
     /// True once the driver reset or removed the device (a TDR, a driver update, the GPU
     /// unplugged): nothing made on it works again, and a new `Gpu` must replace it.
     pub fn removed(&self) -> bool {
-        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+        self.lost.load(Ordering::Acquire) || self.check_removed(None)
+    }
+
+    pub fn check_removed(&self, error: Option<HRESULT>) -> bool {
+        let reason = unsafe { self.device.GetDeviceRemovedReason() };
+        if reason.is_err()
+            || matches!(
+                error,
+                Some(DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET)
+            )
+        {
+            self.lost.store(true, Ordering::Release);
+        }
+        self.lost.load(Ordering::Acquire)
+    }
+
+    pub fn capture_error(&self, error: &windows::core::Error) {
+        self.check_removed(Some(error.code()));
     }
 }
 
@@ -436,7 +458,7 @@ pub fn source_size(source: Source) -> Result<(u32, u32)> {
 /// With `hdr_white` (an HDR monitor's SDR white level, see `hdr_white`), frames are captured in
 /// 16-bit float and tone-mapped to SDR on the GPU before `on_frame` sees them.
 pub fn start(
-    gpu: &Gpu,
+    gpu: &Arc<Gpu>,
     source: Source,
     cursor: bool,
     fps: Option<u32>,
@@ -479,38 +501,48 @@ pub fn start(
         Ok(())
     }))?;
     let flag = stale.clone();
+    let device = gpu.clone();
     pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, _>::new(
         move |pool, _| {
-            let frame = pool.ok()?.TryGetNextFrame()?;
-            let content = frame.ContentSize()?;
-            if content.Width > size.Width || content.Height > size.Height {
-                // The display mode changed or the window grew: the picture no longer fits the
-                // pool. Drop frames until the session is rebuilt at the new size.
-                flag.store(true, Ordering::Release);
-                return Ok(());
-            }
-            let picture = (content.Width as u32 & !1, content.Height as u32 & !1);
-            if picture.0 == 0 || picture.1 == 0 {
-                return Ok(());
-            }
-            let ts = frame.SystemRelativeTime()?.Duration;
-            let tex: ID3D11Texture2D = unsafe {
-                frame
-                    .Surface()?
-                    .cast::<IDirect3DDxgiInterfaceAccess>()?
-                    .GetInterface()?
-            };
-            match &tonemap {
-                None => on_frame(&tex, ts, picture),
-                Some(t) => {
-                    let mut t = t.lock().unwrap();
-                    match t.run(&tex) {
-                        Ok(sdr) => on_frame(sdr, ts, picture),
-                        Err(e) => crate::log(&format!("HDR tone mapping failed: {e}")),
+            let frame = (|| {
+                let frame = pool.ok()?.TryGetNextFrame()?;
+                let content = frame.ContentSize()?;
+                if content.Width > size.Width || content.Height > size.Height {
+                    // The display mode changed or the window grew: the picture no longer fits the
+                    // pool. Drop frames until the session is rebuilt at the new size.
+                    flag.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                let picture = (content.Width as u32 & !1, content.Height as u32 & !1);
+                if picture.0 == 0 || picture.1 == 0 {
+                    return Ok(());
+                }
+                let ts = frame.SystemRelativeTime()?.Duration;
+                let tex: ID3D11Texture2D = unsafe {
+                    frame
+                        .Surface()?
+                        .cast::<IDirect3DDxgiInterfaceAccess>()?
+                        .GetInterface()?
+                };
+                match &tonemap {
+                    None => on_frame(&tex, ts, picture),
+                    Some(t) => {
+                        let mut t = t.lock().unwrap();
+                        let sdr = t
+                            .run(&tex)
+                            .map_err(|e| windows::core::Error::new(E_FAIL, e))?;
+                        on_frame(sdr, ts, picture);
                     }
                 }
-            }
-            Ok(())
+                Ok(())
+            })();
+            frame.inspect_err(|e: &windows::core::Error| {
+                if device.check_removed(Some(e.code())) {
+                    flag.store(true, Ordering::Release);
+                } else {
+                    crate::log(&format!("capture frame failed: {e}"));
+                }
+            })
         },
     ))?;
     session.StartCapture()?;
@@ -548,12 +580,14 @@ pub fn screenshot(
             // The frame goes back to Windows' pool when this returns and may be overwritten
             // with the next one, so the picture is copied out first.
             if let Some(tx) = tx.lock().unwrap().take() {
-                let _ = tx.send(staging_copy(&device, tex));
+                let _ =
+                    tx.send(staging_copy(&device, tex).inspect_err(|e| device.capture_error(e)));
             }
         },
-    )?;
+    )
+    .inspect_err(|e| gpu.capture_error(e))?;
     let staging = rx.recv_timeout(Duration::from_secs(2))??;
-    let (pixels, w, h) = read_back(gpu, &staging)?;
+    let (pixels, w, h) = read_back(gpu, &staging).inspect_err(|e| gpu.capture_error(e))?;
     crate::write_through_part(path, |part| {
         write_png(part, &pixels, w, h).map_err(std::io::Error::other)
     })?;

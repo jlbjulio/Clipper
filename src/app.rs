@@ -343,11 +343,10 @@ impl App {
 
     /// The frame rate actually recorded: CPU encoding is capped at 30 fps (see the recorder).
     fn effective_fps(&self) -> u32 {
-        let caps = encoder::caps(&self.gpu);
-        if caps.direct.contains(&true) || caps.mf.contains(&true) {
-            self.cfg.fps
-        } else {
+        if encoder::choose(&self.gpu, self.cfg.codec).0 == encoder::Backend::MfSoftware {
             self.cfg.fps.min(30)
+        } else {
+            self.cfg.fps
         }
     }
 
@@ -416,6 +415,9 @@ impl App {
         if matches!(self.target, Target::Monitor(_)) {
             self.mode = canvas;
         }
+        if self.gpu.removed() {
+            self.rec.stop();
+        }
         self.pick_gpu();
         if self.gpu.removed() {
             // Still resetting: try again in a couple of seconds.
@@ -450,6 +452,7 @@ impl App {
                 self.retry = 0;
             }
             Err(e) => {
+                self.gpu.check_removed(Some(e.code()));
                 log(&format!("capture failed to start: {e}"));
                 self.retry = 10;
             }

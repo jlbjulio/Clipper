@@ -118,6 +118,9 @@ pub trait Factory: Send + Sync {
     /// must be quick.
     fn pipeline(&self, p: Params, size: (u32, u32)) -> Result<Pipeline, String>;
     fn audio(&self) -> Result<Box<dyn AudioEncoder>, String>;
+    fn device_removed(&self) -> bool {
+        false
+    }
     /// Moves encoding to `gpu`; true when that is a change.
     fn set_gpu(&self, _gpu: Arc<Gpu>) -> bool {
         false
@@ -369,6 +372,7 @@ impl Recorder {
     pub fn set_gpu(&self, gpu: Arc<Gpu>) {
         if self.shared.factory.set_gpu(gpu) {
             self.restart();
+            *self.failed.lock().unwrap() = None;
         }
     }
 
@@ -426,12 +430,17 @@ impl Recorder {
                 .lock()
                 .unwrap()
                 .is_some_and(|at| at.elapsed() < RETRY)
+                || self.shared.factory.device_removed()
             {
                 return;
             }
             match self.start_video(picture) {
-                Ok(v) => *guard = Some(v),
+                Ok(v) => {
+                    *guard = Some(v);
+                    *self.failed.lock().unwrap() = None;
+                }
                 Err(e) => {
+                    self.shared.factory.device_removed();
                     log(&format!("encoder setup failed: {e}"));
                     *self.failed.lock().unwrap() = Some(Instant::now());
                     return;
@@ -452,6 +461,7 @@ impl Recorder {
         let slot = v.next;
         if let Err(e) = convert(v.conv.as_mut(), slot) {
             // A reset GPU fails every frame from here on: rebuild instead of logging each one.
+            self.shared.factory.device_removed();
             log(&format!("frame conversion failed: {e}"));
             v.dead.store(true, Ordering::Release);
             return;
@@ -561,7 +571,8 @@ impl Recorder {
         }
         let due = video.is_none()
             && self.running.load(Ordering::Acquire)
-            && failed.is_some_and(|at| at.elapsed() >= RETRY);
+            && failed.is_some_and(|at| at.elapsed() >= RETRY)
+            && !self.shared.factory.device_removed();
         if due {
             *failed = None;
         }
@@ -797,6 +808,7 @@ impl VideoOut {
                 };
                 self.session = session;
                 self.description = Some(description);
+                self.need_key = true;
             }
             if self.description.is_none() || (self.need_key && !p.keyframe) || sample.is_empty() {
                 continue;
@@ -869,6 +881,10 @@ fn limit(mut p: Params, (backend, _): encoder::Choice) -> Params {
 }
 
 impl Factory for Hardware {
+    fn device_removed(&self) -> bool {
+        self.gpu.lock().unwrap().removed()
+    }
+
     fn pipeline(&self, p: Params, size: (u32, u32)) -> Result<Pipeline, String> {
         let gpu = self.gpu.lock().unwrap().clone();
         let choice = encoder::choose(&gpu, p.codec);
@@ -906,7 +922,6 @@ impl Factory for Hardware {
         encoder::caps(&gpu);
         let mut current = self.gpu.lock().unwrap();
         !Arc::ptr_eq(&current, &gpu) && {
-            encoder::forget_failures();
             *current = gpu;
             true
         }
@@ -1039,11 +1054,16 @@ mod tests {
 
     struct Fakes {
         audio_built: AtomicUsize,
+        removed: AtomicBool,
         /// How the next video encoder fails: (at frame, stalls from frame).
         trouble: Mutex<(Option<u64>, Option<u64>)>,
     }
 
     impl Factory for Fakes {
+        fn device_removed(&self) -> bool {
+            self.removed.load(Ordering::Acquire)
+        }
+
         fn pipeline(&self, p: Params, size: (u32, u32)) -> Result<Pipeline, String> {
             let (fail_at, stall_at) = std::mem::take(&mut *self.trouble.lock().unwrap());
             let start: StartVideo = Box::new(move |p, bitrate| {
@@ -1102,6 +1122,7 @@ mod tests {
             let (tx, saved) = mpsc::channel();
             let factory = Arc::new(Fakes {
                 audio_built: AtomicUsize::new(0),
+                removed: AtomicBool::new(false),
                 trouble: Mutex::default(),
             });
             let rec = Recorder::new(
@@ -1342,6 +1363,29 @@ mod tests {
         rig.play(T0 + 5 * TICKS, true);
         assert!(!rig.rec.recording());
     }
+
+    #[test]
+    fn a_removed_device_only_records_again_after_replacement() {
+        let rig = Rig::new("removed", 30);
+        rig.play(T0 + TICKS, true);
+        assert!(rig.rec.recording());
+        rig.factory.removed.store(true, Ordering::Release);
+        rig.rec.frame(T0 + TICKS, (1280, 720), |_, _| {
+            Err("DXGI_ERROR_DEVICE_RESET".into())
+        });
+        assert!(!rig.rec.recording());
+        assert!(!rig.rec.wants_frame());
+        *rig.rec.failed.lock().unwrap() = Some(Instant::now() - RETRY);
+        assert!(!rig.rec.wants_frame(), "the GPU is still gone");
+        rig.play(T0 + 2 * TICKS, true);
+        assert!(!rig.rec.recording());
+
+        rig.rec.stop();
+        rig.factory.removed.store(false, Ordering::Release);
+        rig.rec.run(Some((1280, 720)));
+        rig.play(T0 + 3 * TICKS, true);
+        assert!(rig.rec.recording());
+    }
 }
 
 /// The real pipeline on this PC's GPUs, headless: a moving test picture through the converter
@@ -1361,6 +1405,7 @@ mod smoke {
     struct Forced {
         gpu: Arc<Gpu>,
         choice: encoder::Choice,
+        start_error: Sender<String>,
     }
 
     impl Factory for Forced {
@@ -1369,10 +1414,13 @@ mod smoke {
             let canvas = convert::canvas(size, choice.1);
             let conv = Converter::new(gpu.clone(), canvas)?;
             let slots = conv.slots();
+            let start_error = self.start_error.clone();
             Ok(Pipeline {
                 conv: Box::new(conv),
                 start: Box::new(move |p, bitrate| {
-                    encoder::video(&gpu, slots, choice, canvas, p.fps, bitrate)
+                    encoder::video(&gpu, slots, choice, canvas, p.fps, bitrate).inspect_err(|e| {
+                        let _ = start_error.send(e.clone());
+                    })
                 }),
                 params: limit(p, choice),
                 canvas,
@@ -1391,10 +1439,12 @@ mod smoke {
             60
         };
         let (tx, saved) = mpsc::channel();
+        let (start_error, errors) = mpsc::channel();
         let rec = Recorder::new(
             Arc::new(Forced {
                 gpu: gpu.clone(),
                 choice,
+                start_error,
             }),
             std::env::temp_dir().join(format!("clipper-smoke-ring-{}", std::process::id())),
             Params {
@@ -1445,7 +1495,14 @@ mod smoke {
         };
         let started = Instant::now();
         let mut frame = 0u32;
-        while started.elapsed() < Duration::from_secs(7) {
+        let outcome = loop {
+            if let Ok(e) = errors.try_recv() {
+                break Err(e);
+            }
+            if started.elapsed() >= Duration::from_secs(7) {
+                rec.save(crate::now_ticks(), out);
+                break saved.recv_timeout(Duration::from_secs(20)).unwrap();
+            }
             // The picture shrinks halfway, as a game changing its window size would: the video
             // keeps its size and encoder.
             let picture = if started.elapsed() < Duration::from_millis(3500) {
@@ -1471,9 +1528,7 @@ mod smoke {
             rec.on_frame(&src, crate::now_ticks(), picture);
             frame += 1;
             thread::sleep(Duration::from_millis(1000 / fps as u64));
-        }
-        rec.save(crate::now_ticks(), out);
-        let outcome = saved.recv_timeout(Duration::from_secs(20)).unwrap();
+        };
         done.store(true, Ordering::Release);
         pump.join().unwrap();
         rec.close(Duration::from_secs(10));
@@ -1502,13 +1557,19 @@ mod smoke {
             };
             println!("{name}: {caps:?}");
             let mut choices = Vec::new();
-            for (i, &format) in Format::ALL.iter().enumerate() {
-                if let Some(direct) = direct.filter(|_| caps.direct[i]) {
-                    choices.push((direct, format));
-                }
-                if caps.mf[i] {
-                    choices.push((Backend::MfHardware, format));
-                }
+            // NVIDIA's broken MFT activation can also disrupt later NVENC sessions in-process.
+            for (backend, supported) in direct
+                .into_iter()
+                .map(|backend| (backend, caps.direct))
+                .chain([(Backend::MfHardware, caps.mf)])
+            {
+                choices.extend(
+                    Format::ALL
+                        .into_iter()
+                        .zip(supported)
+                        .filter(|&(_, supported)| supported)
+                        .map(|(format, _)| (backend, format)),
+                );
             }
             choices.push((Backend::MfSoftware, Format::H264));
             for choice in choices {
@@ -1518,6 +1579,18 @@ mod smoke {
                 }
                 let out = dir.join(format!("{tag}.mp4"));
                 let result = run(gpu.clone(), choice, out);
+                if vendor == "nvidia"
+                    && choice.0 == Backend::MfHardware
+                    && result.as_ref().is_err_and(|e| {
+                        e.starts_with("starting the Media Foundation encoder:")
+                            && e.contains("0x8000FFFF")
+                    })
+                {
+                    println!(
+                        "{tag}: unavailable (MFT activation returned E_UNEXPECTED, 0x8000FFFF)"
+                    );
+                    continue;
+                }
                 println!("{tag}: {result:?}");
                 if result.is_err() {
                     failed.push(tag);

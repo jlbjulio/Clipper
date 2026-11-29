@@ -49,6 +49,7 @@ const VUI_BT709: u32 = 1;
 const REPEAT_SPS_PPS_H264: u32 = 1 << 12;
 const REPEAT_SPS_PPS_HEVC: u32 = 1 << 7;
 const REPEAT_SEQ_HDR_AV1: u32 = 1 << 5;
+const OUTPUT_ANNEX_B_AV1: u32 = 1;
 
 const CODEC_H264: GUID = GUID::from_u128(0x6bc82762_4e63_4ca4_aa85_1e50f321f6bf);
 const CODEC_HEVC: GUID = GUID::from_u128(0x790cdc88_4522_4d7b_9425_bda9975f7603);
@@ -177,7 +178,8 @@ struct Av1Config {
     transfer_characteristics: u32,
     matrix_coefficients: u32,
     color_range: u32,
-    _rest: [u32; 427],
+    chroma_sample_position: u32,
+    _rest: [u32; 426],
 }
 
 /// NV_ENC_CONFIG.
@@ -518,11 +520,12 @@ impl NvEnc {
                     cfg.profile_guid = PROFILE_AV1_MAIN;
                     let av1 = &mut *(&mut cfg.h264 as *mut H264Config as *mut Av1Config);
                     av1.idr_period = fps;
-                    av1.flags |= REPEAT_SEQ_HDR_AV1;
+                    av1.flags = (av1.flags | REPEAT_SEQ_HDR_AV1) & !OUTPUT_ANNEX_B_AV1;
                     av1.color_primaries = VUI_BT709;
                     av1.transfer_characteristics = VUI_BT709;
                     av1.matrix_coefficients = VUI_BT709;
                     av1.color_range = 0;
+                    av1.chroma_sample_position = 0;
                 }
             }
 
@@ -727,6 +730,7 @@ const _: () = {
     assert!(offset_of!(Av1Config, idr_period) == 20);
     assert!(offset_of!(Av1Config, color_primaries) == 68);
     assert!(offset_of!(Av1Config, color_range) == 80);
+    assert!(offset_of!(Av1Config, chroma_sample_position) == 84);
     assert!(offset_of!(H264Config, idr_period) == 8);
     assert!(offset_of!(H264Config, vui) == 72);
     assert!(offset_of!(H264Config, vui.video_signal_type_present_flag) == 80);
