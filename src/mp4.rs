@@ -392,7 +392,14 @@ fn moov(tracks: &[Out], offsets: &[Vec<u64>], wide: bool, movie_length: u32) -> 
                         u32s(b, &[0, 0]);
                         b.extend_from_slice(if video { b"vide" } else { b"soun" });
                         u32s(b, &[0, 0, 0]);
-                        b.extend_from_slice(if video { b"Video\0" } else { b"Audio\0" });
+                        // Editors list the tracks by this name.
+                        let name: &[u8] = match t.entries[0].track {
+                            _ if video => b"Video\0",
+                            crate::audio::GAME => b"Game\0",
+                            crate::audio::MIC => b"Microphone\0",
+                            _ => b"Mix\0",
+                        };
+                        b.extend_from_slice(name);
                     });
                     put_box(b, b"minf", |b| {
                         if video {
@@ -696,6 +703,48 @@ pub mod tests {
         assert_eq!(t[1].stsd, t[2].stsd);
         assert_eq!(&t[0].stsd[12..16], b"avc1");
         assert!(find(&t[0].stsd[8..], &[b"avc1"]).len() == 1);
+    }
+
+    #[test]
+    fn the_mix_plays_by_default_and_separate_tracks_are_named_alternates() {
+        let t0 = 10 * TICKS;
+        let audio = |track: u8| Part {
+            codec: aac(),
+            entries: (0..40)
+                .map(|i| entry(track, t0 + i * AAC, AAC, true, 10))
+                .collect(),
+        };
+        let window = Window {
+            start: t0,
+            end: t0 + TICKS / 2,
+            video: Part {
+                codec: h264(),
+                entries: (0..30)
+                    .map(|i| entry(0, t0 + i * FRAME, FRAME, i == 0, 10))
+                    .collect(),
+            },
+            audio: vec![audio(1), audio(2), audio(3)],
+        };
+        let (file, _) = write(&window, "named");
+        let traks = find(&file, &[b"moov", b"trak"]);
+        let facts: Vec<(u32, u32, &[u8])> = traks
+            .iter()
+            .map(|trak| {
+                let tkhd = find(trak, &[b"tkhd"])[0];
+                let hdlr = find(trak, &[b"mdia", b"hdlr"])[0];
+                (be32(tkhd, 0) & 0xFF_FFFF, be32(tkhd, 32), &hdlr[24..])
+            })
+            .collect();
+        // Flags: 3 = enabled and in the movie, 2 = in the movie only; audio is alternate group 1.
+        assert_eq!(
+            facts,
+            [
+                (3, 0, &b"Video\0"[..]),
+                (3, 1, &b"Mix\0"[..]),
+                (2, 1, &b"Game\0"[..]),
+                (2, 1, &b"Microphone\0"[..]),
+            ]
+        );
     }
 
     #[test]

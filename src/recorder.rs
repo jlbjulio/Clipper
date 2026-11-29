@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
-use crate::audio::{Mixer, RATE};
+use crate::audio::{self, Mixer, RATE};
 use crate::capture::Gpu;
 use crate::config::Quality;
 use crate::convert::{self, Converter, SLOTS};
@@ -128,8 +128,8 @@ struct Video {
 }
 
 struct Audio {
-    enc: Box<dyn AudioEncoder>,
-    session: u32,
+    /// One AAC encoder per track (`audio::MIX`...) with its replay buffer session.
+    tracks: Vec<(u8, Box<dyn AudioEncoder>, u32)>,
     /// Where this run of sound starts, and how many frames went in since.
     first: i64,
     sent: u64,
@@ -331,9 +331,15 @@ impl Recorder {
     pub fn stop(&self) {
         self.running.store(false, Ordering::Release);
         self.end_video();
-        if let Some(mut a) = self.audio.lock().unwrap().take() {
-            let packets = a.enc.drain();
-            self.write_audio(&a, packets);
+        if let Some(a) = self.audio.lock().unwrap().take() {
+            self.end_audio(a);
+        }
+    }
+
+    /// Stores the last packets of every track.
+    fn end_audio(&self, a: Audio) {
+        for (track, mut enc, session) in a.tracks {
+            self.write_audio(track, session, enc.drain());
         }
     }
 
@@ -494,7 +500,7 @@ impl Recorder {
     /// that would start a new one.
     pub fn pump_audio(&self, now: i64, mixer: &Mixer) -> bool {
         let restart = self.wants_frame();
-        self.pump(now, |n| mixer.take(n));
+        self.pump(now - audio::LATENCY, |at, n| mixer.take(at, n));
         restart
     }
 
@@ -519,71 +525,89 @@ impl Recorder {
         due
     }
 
-    fn pump(&self, now: i64, take: impl FnOnce(usize) -> Vec<u8>) {
+    /// Encodes the sound up to `now`. `take(at, frames)` gives the PCM of each track from 48 kHz
+    /// frame `at` (see `audio::frame_at`).
+    fn pump(&self, now: i64, take: impl FnOnce(i64, usize) -> Vec<(u8, Vec<u8>)>) {
         let start = self.shared.video_start.load(Ordering::Acquire);
         let mut guard = self.audio.lock().unwrap();
         // Sound starts with the first frame and goes on while a new video encoder starts.
-        if !self.running.load(Ordering::Acquire) || (guard.is_none() && start == 0) {
+        if !self.running.load(Ordering::Acquire)
+            || (guard.is_none() && start == 0)
+            || self.shared.ring.lock().unwrap().is_none()
+        {
             return;
         }
-        if guard.is_none() {
-            let built = self.shared.factory.audio().and_then(|enc| {
-                let codec = Codec::Aac {
-                    config: AAC_CONFIG.to_vec(),
-                    channels: 2,
-                    rate: RATE,
-                };
-                let session = self.shared.session(codec).ok_or("no replay buffer yet")?;
-                Ok(Audio {
-                    enc,
-                    session,
-                    first: start,
-                    sent: 0,
-                })
-            });
-            match built {
-                Ok(a) => *guard = Some(a),
-                Err(e) => {
-                    log(&format!("audio encoder setup failed: {e}"));
-                    return;
-                }
-            }
-        }
-        let a = guard.as_mut().unwrap();
+        let a = guard.get_or_insert_with(|| Audio {
+            tracks: Vec::new(),
+            first: start,
+            sent: 0,
+        });
         let Some(frames) = audio_due(a.first, now, a.sent) else {
             // Sleep or a stalled PC: the missing time is no part of any clip. The sound starts
             // over at `now` instead of filling the gap with silence.
             log("recording resumed after a gap");
-            let packets = a.enc.drain();
-            let a = guard.take().unwrap();
-            self.write_audio(&a, packets);
-            if let Ok(enc) = self.shared.factory.audio() {
-                *guard = Some(Audio {
-                    enc,
+            let ended = std::mem::replace(
+                a,
+                Audio {
+                    tracks: Vec::new(),
                     first: now,
                     sent: 0,
-                    ..a
-                });
-            }
+                },
+            );
+            self.end_audio(ended);
             return;
         };
         if frames == 0 {
             return;
         }
-        let pcm = take(frames as usize);
         let time = a.first + (a.sent as i128 * TICKS as i128 / RATE as i128) as i64;
+        let pcm = take(audio::frame_at(a.first) + a.sent as i64, frames as usize);
         a.sent += frames;
-        let packets = a.enc.encode(&pcm, time);
-        self.write_audio(a, packets);
+        // A track that is no longer mixed (separate tracks turned off) stores its last packets.
+        let (kept, ended) = std::mem::take(&mut a.tracks)
+            .into_iter()
+            .partition(|t| pcm.iter().any(|(id, _)| *id == t.0));
+        a.tracks = kept;
+        self.end_audio(Audio {
+            tracks: ended,
+            ..*a
+        });
+        for (id, data) in pcm {
+            if !a.tracks.iter().any(|t| t.0 == id) {
+                match self.audio_track() {
+                    Ok((enc, session)) => a.tracks.push((id, enc, session)),
+                    Err(e) => {
+                        log(&format!("audio encoder setup failed: {e}"));
+                        continue;
+                    }
+                }
+            }
+            let (_, enc, session) = a.tracks.iter_mut().find(|t| t.0 == id).unwrap();
+            let packets = enc.encode(&data, time);
+            self.write_audio(id, *session, packets);
+        }
     }
 
-    fn write_audio(&self, a: &Audio, packets: Result<Vec<Packet>, String>) {
+    /// A new AAC encoder and its replay buffer session.
+    fn audio_track(&self) -> Result<(Box<dyn AudioEncoder>, u32), String> {
+        let enc = self.shared.factory.audio()?;
+        let codec = Codec::Aac {
+            config: AAC_CONFIG.to_vec(),
+            channels: 2,
+            rate: RATE,
+        };
+        let session = self.shared.session(codec).ok_or("no replay buffer yet")?;
+        Ok((enc, session))
+    }
+
+    fn write_audio(&self, track: u8, session: u32, packets: Result<Vec<Packet>, String>) {
         match packets {
             Ok(packets) => {
                 for p in packets {
                     if self
                         .shared
-                        .append(1, a.session, p.time, AAC_FRAME, true, &p.data)
+                        .append(track, session, p.time, AAC_FRAME, true, &p.data)
+                        && track == audio::MIX
                     {
                         self.shared
                             .audio_mark
@@ -968,6 +992,8 @@ mod tests {
         dir: PathBuf,
         factory: Arc<Fakes>,
         taken: Arc<Mutex<Vec<usize>>>,
+        /// The tracks the fake mixer hands out.
+        tracks: Mutex<Vec<u8>>,
     }
 
     const T0: i64 = 1_000_000 * TICKS;
@@ -1006,6 +1032,7 @@ mod tests {
                 dir,
                 factory,
                 taken: Arc::default(),
+                tracks: Mutex::new(vec![audio::MIX]),
             }
         }
 
@@ -1033,9 +1060,10 @@ mod tests {
                     a += TICKS / 50;
                     self.clock.store(a, Ordering::Release);
                     let taken = self.taken.clone();
-                    self.rec.pump(a, |n| {
+                    let tracks = self.tracks.lock().unwrap().clone();
+                    self.rec.pump(a, |_, n| {
                         taken.lock().unwrap().push(n);
-                        vec![0; n * 4]
+                        tracks.into_iter().map(|t| (t, vec![0; n * 4])).collect()
                     });
                 }
                 t = next;
@@ -1187,6 +1215,30 @@ mod tests {
     }
 
     #[test]
+    fn separate_tracks_get_an_encoder_each_and_end_when_turned_off() {
+        let rig = Rig::new("tracks", 10);
+        *rig.tracks.lock().unwrap() = vec![audio::MIX, audio::GAME, audio::MIC];
+        rig.play(T0 + 12 * TICKS, true);
+        let (file, _) = rig.save("three.mp4");
+        let t = tracks(&file);
+        assert_eq!(t.len(), 4, "video, mix, game, microphone");
+        for a in &t[1..] {
+            let secs = a.durations.len() as f64 * 1024.0 / 48_000.0;
+            assert!((secs - 10.0).abs() < 0.05, "{secs}");
+        }
+        assert_eq!(rig.factory.audio_built.load(Ordering::Acquire), 3);
+        // Back to one track: the others stop where it was turned off.
+        *rig.tracks.lock().unwrap() = vec![audio::MIX];
+        rig.play(T0 + 17 * TICKS, true);
+        let (file, _) = rig.save("one.mp4");
+        let t = tracks(&file);
+        assert_eq!(t.len(), 4);
+        let secs = |i: usize| t[i].durations.len() as f64 * 1024.0 / 48_000.0;
+        assert!((secs(1) - 10.0).abs() < 0.05, "{}", secs(1));
+        assert!((secs(2) - 5.0).abs() < 0.05, "{}", secs(2));
+    }
+
+    #[test]
     fn stopping_keeps_the_history_and_nothing_is_recorded_before_the_first_frame() {
         let rig = Rig::new("stop", 10);
         rig.rec.save(rig.now(), rig.dir.join("none.mp4"));
@@ -1267,38 +1319,73 @@ mod smoke {
         rec.run(Some((w, h)));
         let src = bgra_texture(&gpu, w, h).unwrap();
         let blank = bgra_texture(&gpu, w, h).unwrap();
+        let flash = bgra_texture(&gpu, w, h).unwrap();
         let black = vec![0u8; (w * h * 4) as usize];
-        let white = vec![0xFFu8; 200 * 200 * 4];
+        let white = vec![0xFFu8; (w * h * 4) as usize];
         unsafe {
             gpu.ctx
-                .UpdateSubresource(&blank, 0, None, black.as_ptr() as _, w * 4, 0)
+                .UpdateSubresource(&blank, 0, None, black.as_ptr() as _, w * 4, 0);
+            gpu.ctx
+                .UpdateSubresource(&flash, 0, None, white.as_ptr() as _, w * 4, 0);
         };
 
+        // Sound through the real mixer on separate tracks, from two simulated devices whose
+        // clocks drift 0.1% either way: the game plays a 1 kHz burst at every white frame, the
+        // microphone a faint hum. Check sync by comparing the two in the clip.
+        let mixer = Mixer::default();
+        mixer.system.store(true, Ordering::Release);
+        mixer.mic.store(true, Ordering::Release);
+        mixer.set_separate(true);
+        let flashes: Arc<Mutex<Vec<i64>>> = Arc::default();
         let done = Arc::new(AtomicBool::new(false));
+        let devices = [(false, 44_100, 1.001), (true, 48_000, 0.999)].map(|(mic, rate, speed)| {
+            let (feed, flashes, done) = (mixer.add_test_source(mic), flashes.clone(), done.clone());
+            thread::spawn(move || {
+                let mut line = audio::Timeline::new(rate);
+                let true_rate = rate as f64 * speed;
+                let t0 = crate::now_ticks();
+                let mut n = 0u64;
+                while !done.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(10));
+                    // Sound captured until 30 ms ago, when every white frame of it is known.
+                    let until = crate::now_ticks() - TICKS * 3 / 100 - t0;
+                    let target = (until as f64 / TICKS as f64 * true_rate) as u64;
+                    let at = |i: u64| t0 + (i as f64 / true_rate * TICKS as f64) as i64;
+                    let shown = flashes.lock().unwrap().clone();
+                    let frames: Vec<[f32; 2]> = (n..target.max(n))
+                        .map(|i| {
+                            let phase = i as f64 / true_rate * std::f64::consts::TAU;
+                            let t = at(i);
+                            let v = if mic {
+                                0.003 * (phase * 300.0).sin()
+                            } else if shown.iter().any(|&f| t >= f && t < f + TICKS / 10) {
+                                0.5 * (phase * 1000.0).sin()
+                            } else {
+                                0.0
+                            };
+                            [v as f32; 2]
+                        })
+                        .collect();
+                    if !frames.is_empty() {
+                        line.push(at(n), &frames, false, &feed);
+                    }
+                    n = target.max(n);
+                }
+            })
+        });
         let pump = {
             let (rec, done) = (rec.clone(), done.clone());
             thread::spawn(move || {
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                let mut n = 0usize;
                 while !done.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_millis(20));
-                    rec.pump(crate::now_ticks(), |frames| {
-                        let pcm = (n..n + frames)
-                            .flat_map(|i| {
-                                let s = ((i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32)
-                                    .sin()
-                                    * 8000.0) as i16;
-                                [s.to_le_bytes(), s.to_le_bytes()].concat()
-                            })
-                            .collect();
-                        n += frames;
-                        pcm
-                    });
+                    rec.pump_audio(crate::now_ticks(), &mixer);
                 }
             })
         };
         let started = Instant::now();
         let mut frame = 0u32;
+        let mut second = 0;
         while started.elapsed() < Duration::from_secs(7) {
             // The picture shrinks halfway, as a game changing its window size would: the video
             // keeps its size and encoder.
@@ -1317,12 +1404,23 @@ mod smoke {
                 bottom: y + 200,
                 back: 1,
             };
+            // The first frame of every second of the QPC clock is white.
+            let now = crate::now_ticks();
+            let white_frame = now / TICKS != second;
+            second = now / TICKS;
             unsafe {
-                gpu.ctx.CopyResource(&src, &blank);
-                gpu.ctx
-                    .UpdateSubresource(&src, 0, Some(&square), white.as_ptr() as _, 800, 0);
+                if white_frame {
+                    gpu.ctx.CopyResource(&src, &flash);
+                } else {
+                    gpu.ctx.CopyResource(&src, &blank);
+                    gpu.ctx
+                        .UpdateSubresource(&src, 0, Some(&square), white.as_ptr() as _, 800, 0);
+                }
             }
-            rec.on_frame(&src, crate::now_ticks(), picture);
+            if white_frame {
+                flashes.lock().unwrap().push(now);
+            }
+            rec.on_frame(&src, now, picture);
             frame += 1;
             thread::sleep(Duration::from_millis(1000 / fps as u64));
         }
@@ -1330,6 +1428,7 @@ mod smoke {
         let outcome = saved.recv_timeout(Duration::from_secs(20)).unwrap();
         done.store(true, Ordering::Release);
         pump.join().unwrap();
+        devices.into_iter().for_each(|d| d.join().unwrap());
         rec.close(Duration::from_secs(10));
         outcome
     }
