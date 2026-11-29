@@ -15,12 +15,16 @@ It is a small replacement for the Xbox Game Bar's "record what happened": one 4 
 - **Screenshots** of whatever the monitor you are using shows, saved as PNG next to your clips.
 - **Works over full-screen games.** Clips and screenshots capture borderless and exclusive full-screen games, and a game that changes the screen resolution keeps its picture in the clip.
 - **A quiet confirmation.** A small card shows "Clip saved" in the corner for two seconds. The mouse goes straight through it and the game keeps focus.
-- **Game sound and your microphone** in one track, in sync with the picture. Pick any output and input in settings, or leave both on the Windows default and Clipper follows it.
+- **Game sound and your microphone**, in sync with the picture. Pick any output and input in settings, or leave both on the Windows default and Clipper follows it.
+- **Only the game's sound if you want it.** Leave Discord and music out of your clips (Windows 11), or keep the game and your microphone on separate tracks for editing.
+- **Clips named after the game**, optionally in a folder per game.
+- **HDR screens look right.** Clips and screenshots of an HDR monitor keep their colours instead of coming out washed out.
 - **Follows you across monitors.** Screenshots and desktop recording use the screen that holds the focused window.
 - **Your choice of quality:** three presets, or a bitrate of your own in kbps. The bitrate is a target, not a fixed rate: busy scenes use it, still ones use far less.
 - **Light on laptops with two graphics chips.** Clipper records with the power-saving GPU, so a dedicated card can stay asleep on the desktop.
 - **Runs on any Windows PC.** It uses the GPU's video encoder when there is one, and falls back to software encoding at 30 fps when there is not.
-- **Clips play everywhere:** H.264 and AAC in a standard MP4, ready for Discord, browsers and phones.
+- **Clips play everywhere:** H.264 and AAC in a standard MP4, ready for Discord, browsers and phones. Choose HEVC or AV1 for smaller files when your GPU supports them.
+- **Stays up to date if you ask.** Check for a new version from the tray, or let Clipper check once a day. It only tells you; nothing installs by itself.
 
 <p align="center"><img src="docs/notification.png" alt="The confirmation card: Clip saved, 30 s, 16 MB" width="425"></p>
 
