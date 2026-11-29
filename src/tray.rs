@@ -8,15 +8,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_NONE, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetSystemMetrics,
     HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MF_GRAYED,
     MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
     SetForegroundWindow, SetWindowTextW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, WM_APP, WM_HOTKEY, WM_NULL, WM_POWERBROADCAST, WNDCLASSW,
+    TrackPopupMenu, WM_APP, WM_DISPLAYCHANGE, WM_HOTKEY, WM_NULL, WM_POWERBROADCAST, WNDCLASSW,
 };
 
 pub const CLASS: &str = "ClipperTray";
@@ -35,6 +35,11 @@ pub const WM_RECREATE: u32 = WM_APP + 6;
 pub const WM_POWER: u32 = WM_APP + 7;
 /// Recording skipped a gap (the PC stalled or slept) and needs a fresh capture session.
 pub const WM_RESTART: u32 = WM_APP + 8;
+/// The focus moved, a window was minimized, dragged or closed, or the display changed: what to
+/// record is decided again now rather than on the next poll.
+pub const WM_RECHECK: u32 = WM_APP + 9;
+/// An update check finished; the result waits in the app's channel.
+pub const WM_UPDATE: u32 = WM_APP + 10;
 
 const CALLBACK: u32 = WM_APP + 100;
 
@@ -94,9 +99,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             PostMessageW(hwnd, WM_POWER, w, 0);
             return 1;
         }
+        // A game switching the display mode: its capture needs restarting now.
+        if msg == WM_DISPLAYCHANGE {
+            PostMessageW(hwnd, WM_RECHECK, 0, 0);
+        }
         // The main loop handles these before dispatching, so they only get here from a modal
         // loop. Clicks on the icon meanwhile are dropped, as menus do.
-        if msg == WM_HOTKEY || (WM_RELOAD..=WM_RESTART).contains(&msg) {
+        if msg == WM_HOTKEY || (WM_RELOAD..=WM_UPDATE).contains(&msg) {
             DEFERRED.with_borrow_mut(|d| d.push((msg, w, l)));
             return 0;
         }
@@ -220,6 +229,15 @@ impl Tray {
         self.data.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         self.data.hIcon = self.icons[if recording { 0 } else { 1 }];
         copy(&mut self.data.szTip, tip);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data) };
+    }
+
+    /// Shows a Windows notification from the icon. Clicking it sends `NIN_BALLOONUSERCLICK`.
+    pub fn balloon(&mut self, title: &str, text: &str) {
+        self.data.uFlags = NIF_INFO;
+        self.data.dwInfoFlags = NIIF_NONE;
+        copy(&mut self.data.szInfoTitle, title);
+        copy(&mut self.data.szInfo, text);
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data) };
     }
 

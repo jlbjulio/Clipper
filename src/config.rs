@@ -165,6 +165,8 @@ pub struct Config {
     pub record_desktop: bool,
     /// Programs the user added as games, for those detection misses.
     pub extra_games: Vec<PathBuf>,
+    /// Programs the user marked as not games, even when detection says they are.
+    pub ignored_games: Vec<PathBuf>,
     /// Record the monitor holding the focused window; otherwise always `monitor`.
     pub follow_focus: bool,
     /// Device name (\\.\DISPLAY1) of the fixed or fallback monitor; empty means the primary one.
@@ -191,7 +193,7 @@ pub struct Config {
     pub update_check: bool,
 }
 
-pub const CLIP_LENGTHS: [u32; 5] = [15, 30, 60, 90, 120];
+pub const CLIP_LENGTHS: [u32; 7] = [15, 30, 60, 90, 120, 300, 600];
 pub const FRAME_RATES: [u32; 2] = [30, 60];
 /// Accepted custom bitrates in kbps.
 pub const BITRATES: std::ops::RangeInclusive<u32> = 1_000..=100_000;
@@ -225,6 +227,24 @@ pub fn is_inside(path: &std::path::Path, dir: &std::path::Path) -> bool {
     path.to_string_lossy().to_lowercase().starts_with(&dir)
 }
 
+/// Paths separated by `|`, which Windows never allows in a path.
+fn path_list(value: &str) -> Vec<PathBuf> {
+    value
+        .split('|')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn path_text(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -239,6 +259,7 @@ impl Default for Config {
             mic_device: String::new(),
             record_desktop: false,
             extra_games: Vec::new(),
+            ignored_games: Vec::new(),
             follow_focus: true,
             monitor: String::new(),
             gpu: String::new(),
@@ -331,15 +352,8 @@ impl Config {
                 "system_audio_device" => c.system_device = value.to_string(),
                 "microphone_device" => c.mic_device = value.to_string(),
                 "record_desktop" => c.record_desktop = flag().unwrap_or(c.record_desktop),
-                // Separated by `|`, which Windows never allows in a path.
-                "extra_games" => {
-                    c.extra_games = value
-                        .split('|')
-                        .map(str::trim)
-                        .filter(|p| !p.is_empty())
-                        .map(PathBuf::from)
-                        .collect()
-                }
+                "extra_games" => c.extra_games = path_list(value),
+                "ignored_games" => c.ignored_games = path_list(value),
                 "follow_focus" => c.follow_focus = flag().unwrap_or(c.follow_focus),
                 "monitor" => c.monitor = value.to_string(),
                 "gpu" => c.gpu = value.to_string(),
@@ -378,7 +392,8 @@ impl Config {
             "# Clipper settings. Edit here or from the tray icon > Settings.\n\
              clip_seconds = {}\nfps = {}\nquality = {}\nbitrate_kbps = {}\ncursor = {}\n\
              system_audio = {}\nmicrophone = {}\nsystem_audio_device = {}\nmicrophone_device = {}\n\
-             record_desktop = {}\nextra_games = {}\nfollow_focus = {}\nmonitor = {}\ngpu = {}\n\
+             record_desktop = {}\nextra_games = {}\nignored_games = {}\n\
+             follow_focus = {}\nmonitor = {}\ngpu = {}\n\
              clip_hotkey = {}\nscreenshot_hotkey = {}\npause_hotkey = {}\n\
              clips_folder = {}\nscreenshots_folder = {}\n\
              notifications = {}\nstart_with_windows = {}\n\
@@ -394,11 +409,8 @@ impl Config {
             self.system_device,
             self.mic_device,
             self.record_desktop,
-            self.extra_games
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join("|"),
+            path_text(&self.extra_games),
+            path_text(&self.ignored_games),
             self.follow_focus,
             self.monitor,
             self.gpu,
@@ -457,6 +469,10 @@ mod tests {
             extra_games: vec![
                 r"D:\Games\Some Private Server\wow.exe".into(),
                 r"C:\itch\tiny game\game.exe".into(),
+            ],
+            ignored_games: vec![
+                r"C:\Program Files\Some Launcher\launcher.exe".into(),
+                r"D:\Tools\benchmark.exe".into(),
             ],
             follow_focus: false,
             monitor: r"\\.\DISPLAY2".into(),
@@ -519,6 +535,25 @@ mod tests {
         );
         // Buffers up to ten minutes are accepted.
         assert_eq!(Config::parse("clip_seconds = 600").clip_secs, 600);
+    }
+
+    #[test]
+    fn ignored_games_skip_empty_entries_and_default_to_none() {
+        assert!(Config::parse("").ignored_games.is_empty());
+        let c = Config::parse(r"ignored_games = C:\a\one.exe| |D:\b two\two.exe|");
+        assert_eq!(
+            c.ignored_games,
+            vec![
+                PathBuf::from(r"C:\a\one.exe"),
+                PathBuf::from(r"D:\b two\two.exe")
+            ]
+        );
+        // An empty list is written as an empty value and reads back empty.
+        assert!(
+            Config::parse(&Config::default().to_text())
+                .ignored_games
+                .is_empty()
+        );
     }
 
     #[test]

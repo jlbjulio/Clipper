@@ -34,15 +34,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::capture::Source;
 use crate::config::{Config, Hotkey};
-use crate::games::Games;
+use crate::games::{self, Games};
 use crate::overlay::Overlay;
 use crate::recorder::{Outcome, Params, Recorder, TICKS};
 use crate::text::t;
 use crate::tray::{self, Tray, wide};
+use crate::update::{self, Found, Updates};
 use crate::{audio, capture, hotkeys, log, now_ticks, stamp, unique_path};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
+use windows_sys::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 
 const HK_CLIP: i32 = 1;
 const HK_SHOT: i32 = 2;
@@ -63,6 +65,15 @@ const MENU_CLIPS: u32 = 4;
 const MENU_SHOTS: u32 = 5;
 const MENU_SETTINGS: u32 = 6;
 const MENU_QUIT: u32 = 7;
+const MENU_UPDATE: u32 = 8;
+
+/// Timer id of the poll that decides what to record.
+const POLL_TIMER: usize = 1;
+/// The poll while nothing is changing: window events report most changes at once, this catches
+/// the rest (a game starting behind another window, a capture that ended).
+const POLL_IDLE_MS: u32 = 2_000;
+/// The poll while a new target waits to be confirmed or a failed capture to be retried.
+const POLL_BUSY_MS: u32 = 500;
 
 enum Saved {
     Clip(Outcome),
@@ -79,14 +90,19 @@ fn post_saved(tx: &Sender<Saved>, hwnd: usize, saved: Saved) {
 
 fn open_folder(dir: &Path) {
     let _ = fs::create_dir_all(dir);
-    let dir = wide(&dir.display().to_string());
+    shell_open(&dir.display().to_string());
+}
+
+/// Opens a folder or web page the way Explorer would.
+pub fn shell_open(target: &str) {
+    let target = wide(target);
     // ShellExecute wants a single-threaded apartment; the tray thread is multithreaded.
     thread::spawn(move || unsafe {
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
         ShellExecuteW(
             null_mut(),
             wide("open").as_ptr(),
-            dir.as_ptr(),
+            target.as_ptr(),
             null_mut(),
             null_mut(),
             SW_SHOWNORMAL,
@@ -251,6 +267,11 @@ struct App {
     segs: PathBuf,
     /// Quit was chosen and pending saves are done: the message loop ends.
     quit: bool,
+    /// The poll's current interval.
+    poll_ms: u32,
+    updates: Updates,
+    /// The page of the newer version the last notification announced.
+    release_page: Option<String>,
 }
 
 impl App {
@@ -331,6 +352,10 @@ impl App {
         }
         self.target = target;
         self.game = game;
+        self.games.follow(match target {
+            Target::Window(h) => Some(h),
+            _ => None,
+        });
         if let Target::Monitor(m) = target {
             self.monitor = m;
         }
@@ -464,7 +489,8 @@ impl App {
             self.register_keys();
         }
         self.fallback = fallback_monitor(&self.cfg);
-        self.games.set_added(&self.cfg.extra_games);
+        self.games
+            .set_lists(&self.cfg.extra_games, &self.cfg.ignored_games);
         let (target, game) = self.want();
         // New parameters start a new segment, which needs a fresh session to get its first frame.
         if !self.halted()
@@ -665,6 +691,7 @@ impl App {
             (MENU_SHOTS, tx.open_shots.to_string(), true),
             (0, String::new(), true),
             (MENU_SETTINGS, tx.settings.to_string(), true),
+            (MENU_UPDATE, tx.check_updates.to_string(), true),
             (MENU_QUIT, tx.quit.to_string(), true),
         ];
         match self.tray.menu(anchor, &items) {
@@ -674,23 +701,65 @@ impl App {
             MENU_CLIPS => open_folder(&self.cfg.clips_dir),
             MENU_SHOTS => open_folder(&self.cfg.shots_dir),
             MENU_SETTINGS => open_settings(),
+            MENU_UPDATE => self.updates.start(true, self.tray.hwnd),
             MENU_QUIT => self.quit(),
             _ => {}
         }
     }
 
-    fn tick(&mut self) {
+    /// Shows the result of an update check, when there is one worth showing.
+    fn update_checked(&mut self) {
+        let Some(found) = self.updates.finished() else {
+            return;
+        };
+        let tx = t();
+        let (title, text) = match &found {
+            Found::Newer { version, .. } => (
+                tx.update_available.replace("{version}", version),
+                tx.update_click.to_string(),
+            ),
+            Found::Current => (
+                tx.up_to_date.to_string(),
+                tx.up_to_date_detail.replace("{version}", update::VERSION),
+            ),
+            Found::Failed(_) => (
+                tx.update_failed.to_string(),
+                tx.update_failed_detail.to_string(),
+            ),
+        };
+        self.release_page = match found {
+            Found::Newer { url, .. } => Some(url),
+            _ => None,
+        };
+        self.tray.balloon(&title, &text);
+    }
+
+    /// Sets the poll's interval: quick while a change is pending, slow otherwise. `restart`
+    /// starts a full interval now even when it is unchanged.
+    fn schedule(&mut self, restart: bool) {
+        let busy = self.candidate.0 != self.target || (self.session.is_none() && self.retry > 0);
+        let ms = if busy { POLL_BUSY_MS } else { POLL_IDLE_MS };
+        if restart || ms != self.poll_ms {
+            self.poll_ms = ms;
+            unsafe { SetTimer(self.tray.hwnd, POLL_TIMER, ms, None) };
+        }
+    }
+
+    /// Decides what to record. `poll` is true on the timer, false on a window event.
+    fn tick(&mut self, poll: bool) {
         if self.halted() {
             return;
         }
-        // A new target must hold for two ticks (~1 s): a quick Alt+Tab or a glance at another
-        // monitor does not restart capture.
+        // A new target must hold for two polls (~1 s): a quick Alt+Tab or a glance at another
+        // monitor does not restart capture. Window events only start the count, and the poll
+        // restarts with them, so a burst of events cannot confirm a target at once.
         let (want, game) = self.want();
-        self.candidate = if want == self.candidate.0 {
-            (want, self.candidate.1.saturating_add(1))
-        } else {
-            (want, 1)
-        };
+        if want != self.candidate.0 {
+            self.candidate = (want, 1);
+            self.schedule(true);
+        } else if poll {
+            self.candidate.1 = self.candidate.1.saturating_add(1);
+        }
         let settled = want != self.target && self.candidate.1 >= 2;
         // Windows ends a session when its window closes or its monitor changes (resolution,
         // unplugging, sleep). A game switching the display mode is compared against the mode
@@ -708,7 +777,9 @@ impl App {
         };
         // A capture that failed to start is retried every few seconds, not on every tick.
         if self.session.is_none() && self.retry > 0 && !settled {
-            self.retry -= 1;
+            if poll {
+                self.retry -= 1;
+            }
             return;
         }
         if settled || dead {
@@ -806,7 +877,7 @@ pub fn run() {
 
     let fallback = fallback_monitor(&cfg);
     let monitor = target_monitor(&cfg, fallback);
-    let games = Games::new(&cfg.extra_games);
+    let games = Games::new(&cfg.extra_games, &cfg.ignored_games, tray.hwnd);
     let mut app = App {
         cfg,
         tray,
@@ -833,6 +904,9 @@ pub fn run() {
         issued: HashSet::new(),
         segs,
         quit: false,
+        poll_ms: 0,
+        updates: Updates::new(),
+        release_page: None,
     };
     set_autostart(app.cfg.autostart);
     hotkeys::start(app.tray.hwnd as usize);
@@ -849,7 +923,7 @@ pub fn run() {
         app.cfg.shot_key.label()
     ));
 
-    unsafe { SetTimer(app.tray.hwnd, 1, 500, None) };
+    app.schedule(true);
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
         match msg.message {
@@ -864,7 +938,17 @@ pub fn run() {
                     unsafe { KillTimer(app.tray.hwnd, OVERLAY_TIMER) };
                 }
             }
-            WM_TIMER => app.tick(),
+            WM_TIMER if msg.wParam == POLL_TIMER => {
+                app.tick(true);
+                app.schedule(false);
+                app.updates.daily(app.cfg.update_check, app.tray.hwnd);
+            }
+            tray::WM_RECHECK => {
+                games::rechecking();
+                app.tick(false);
+                app.schedule(false);
+            }
+            tray::WM_UPDATE => app.update_checked(),
             WM_HOTKEY => match msg.wParam as i32 {
                 HK_CLIP => app.save_clip(),
                 HK_SHOT => app.screenshot(),
@@ -874,6 +958,11 @@ pub fn run() {
             tray::WM_TRAY => match msg.wParam {
                 NIN_SELECT | NIN_KEYSELECT => open_settings(),
                 x if x == WM_CONTEXTMENU as usize => app.menu(msg.lParam),
+                x if x == NIN_BALLOONUSERCLICK as usize => {
+                    if let Some(page) = app.release_page.take() {
+                        update::open(&page);
+                    }
+                }
                 _ => {}
             },
             tray::WM_SAVED => {

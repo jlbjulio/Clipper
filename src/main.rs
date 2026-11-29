@@ -15,6 +15,7 @@ mod recorder;
 mod settings;
 mod text;
 mod tray;
+mod update;
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};

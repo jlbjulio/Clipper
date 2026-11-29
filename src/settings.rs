@@ -42,10 +42,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::capture;
 use crate::config::{
-    CLIP_LENGTHS, Config, FRAME_RATES, Hotkey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, Quality,
+    AudioSource, CLIP_LENGTHS, Codec, Config, FRAME_RATES, Hotkey, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+    Quality,
 };
 use crate::text::{Text, t};
 use crate::tray::{self, wide};
+use crate::update::{self, Found};
 
 const TITLE: &str = "Clipper";
 /// The record red from the app icon. Used only for the live "recording" indicator.
@@ -278,6 +280,43 @@ struct Settings {
     icon: egui::TextureHandle,
     /// clipper.exe runs from Downloads or a temporary folder, which may be cleaned.
     temporary: bool,
+    /// The last "Check now" result, and the check under way.
+    update: Option<Found>,
+    checking: Option<std::sync::mpsc::Receiver<Found>>,
+}
+
+/// `90 s`, `2 min`.
+fn length_label(secs: u32, tx: &Text) -> String {
+    if secs >= 120 && secs.is_multiple_of(60) {
+        format!("{} {}", secs / 60, tx.minutes)
+    } else {
+        format!("{secs} {}", tx.seconds)
+    }
+}
+
+/// `56 MB`, `1.9 GB`.
+fn size_label(bytes: f64) -> String {
+    if bytes >= 1e9 {
+        format!("{:.1} GB", bytes / 1e9)
+    } else {
+        format!("{:.0} MB", bytes / 1e6)
+    }
+}
+
+/// A program's rows in the games lists: its name, and `prefix · folder` below.
+fn program_label(exe: &Path, prefix: Option<&str>) -> (String, String) {
+    let name = exe
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let folder = exe
+        .parent()
+        .map(|f| f.display().to_string())
+        .unwrap_or_default();
+    match prefix {
+        Some(p) => (name, format!("{p} · {folder}")),
+        None => (name, folder),
+    }
 }
 
 /// True when this program runs from Downloads or a temporary folder (a download opened straight
@@ -638,12 +677,31 @@ impl Settings {
 
     fn body(&mut self, ui: &mut egui::Ui, tx: &Text, p: &Palette) {
         card(ui, tx.sec_recording, p, |ui| {
-            let secs: Vec<(u32, String)> = CLIP_LENGTHS
-                .iter()
-                .map(|&s| (s, format!("{s} {}", tx.seconds)))
-                .collect();
-            row(ui, tx.clip_length, None, p, true, |ui| {
-                segmented(ui, &mut self.edit.clip_secs, &secs, p)
+            let (w, h) = self.monitors.first().map_or((1920, 1080), |m| m.size);
+            let preset = |q: Quality, fps: u32| q.bitrate(w, h, fps);
+            let bitrate = if self.edit.bitrate_kbps > 0 {
+                self.edit.bitrate_kbps * 1000
+            } else {
+                preset(self.edit.quality, self.edit.fps)
+            };
+            let bytes = bitrate as f64 * self.edit.clip_secs as f64 / 8.0;
+            let estimate = tx.disk_estimate.replace("{size}", &size_label(bytes));
+            row(ui, tx.clip_length, Some(&estimate), p, true, |ui| {
+                // A length set in config.ini that is not in the list stays selectable.
+                let saved =
+                    (!CLIP_LENGTHS.contains(&self.edit.clip_secs)).then_some(self.edit.clip_secs);
+                egui::ComboBox::from_id_salt("clip length")
+                    .selected_text(length_label(self.edit.clip_secs, tx))
+                    .width(110.0)
+                    .show_ui(ui, |ui| {
+                        for secs in CLIP_LENGTHS.into_iter().chain(saved) {
+                            ui.selectable_value(
+                                &mut self.edit.clip_secs,
+                                secs,
+                                length_label(secs, tx),
+                            );
+                        }
+                    });
             });
             let fps: Vec<(u32, String)> = FRAME_RATES
                 .iter()
@@ -652,15 +710,6 @@ impl Settings {
             row(ui, tx.frame_rate, None, p, false, |ui| {
                 segmented(ui, &mut self.edit.fps, &fps, p)
             });
-            let (w, h) = self.monitors.first().map_or((1920, 1080), |m| m.size);
-            let preset = |q: Quality, fps: u32| q.bitrate(w, h, fps);
-            let bitrate = if self.edit.bitrate_kbps > 0 {
-                self.edit.bitrate_kbps * 1000
-            } else {
-                preset(self.edit.quality, self.edit.fps)
-            };
-            let mb = bitrate as f64 * self.edit.clip_secs as f64 / 8e6;
-            let estimate = tx.disk_estimate.replace("{mb}", &format!("{mb:.0}"));
             // The three presets, then Custom: a bitrate of the user's own.
             const CUSTOM: usize = 3;
             let mut choice = if self.edit.bitrate_kbps > 0 {
@@ -677,7 +726,7 @@ impl Settings {
                 (2, tx.q_high.to_string()),
                 (CUSTOM, tx.q_custom.to_string()),
             ];
-            row(ui, tx.quality, Some(&estimate), p, false, |ui| {
+            row(ui, tx.quality, None, p, false, |ui| {
                 segmented(ui, &mut choice, &q, p)
             });
             match choice {
@@ -705,6 +754,14 @@ impl Settings {
                     );
                 });
             }
+            let codecs = [
+                (Codec::H264, "H.264".to_string()),
+                (Codec::Hevc, "HEVC".to_string()),
+                (Codec::Av1, "AV1".to_string()),
+            ];
+            row(ui, tx.codec, Some(tx.codec_note), p, false, |ui| {
+                segmented(ui, &mut self.edit.codec, &codecs, p)
+            });
             row(ui, tx.show_cursor, None, p, false, |ui| {
                 switch(ui, &mut self.edit.cursor, p)
             });
@@ -761,6 +818,20 @@ impl Settings {
                         tx.device_auto,
                     );
                 });
+                let mut only_game = self.edit.audio_source == AudioSource::Game;
+                row(
+                    ui,
+                    tx.game_audio_only,
+                    Some(tx.game_audio_note),
+                    p,
+                    false,
+                    |ui| switch(ui, &mut only_game, p),
+                );
+                self.edit.audio_source = if only_game {
+                    AudioSource::Game
+                } else {
+                    AudioSource::All
+                };
             }
             row(ui, tx.microphone, None, p, false, |ui| {
                 switch(ui, &mut self.edit.mic, p)
@@ -776,6 +847,14 @@ impl Settings {
                     );
                 });
             }
+            row(
+                ui,
+                tx.separate_tracks,
+                Some(tx.separate_tracks_note),
+                p,
+                false,
+                |ui| switch(ui, &mut self.edit.separate_tracks, p),
+            );
         });
 
         card(ui, tx.sec_capture, p, |ui| {
@@ -830,19 +909,15 @@ impl Settings {
                         }
                     });
             });
+            row(ui, tx.hdr_tonemap, Some(tx.hdr_note), p, false, |ui| {
+                switch(ui, &mut self.edit.hdr_tonemap, p)
+            });
         });
 
         card(ui, tx.sec_games, p, |ui| {
             let mut remove = None;
             for (i, exe) in self.edit.extra_games.iter().enumerate() {
-                let name = exe
-                    .file_stem()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let folder = exe
-                    .parent()
-                    .map(|f| f.display().to_string())
-                    .unwrap_or_default();
+                let (name, folder) = program_label(exe, None);
                 row(ui, &name, Some(&folder), p, i == 0, |ui| {
                     if ui.button(tx.clear).clicked() {
                         remove = Some(i);
@@ -858,9 +933,39 @@ impl Settings {
                     && let Some(exe) = pick_program(tx.programs)
                     && !self.edit.extra_games.contains(&exe)
                 {
+                    // One program is never on both lists.
+                    self.edit.ignored_games.retain(|p| *p != exe);
                     self.edit.extra_games.push(exe);
                 }
             });
+            let mut remove = None;
+            for (i, exe) in self.edit.ignored_games.iter().enumerate() {
+                let (name, detail) = program_label(exe, Some(tx.ignored));
+                row(ui, &name, Some(&detail), p, false, |ui| {
+                    if ui.button(tx.clear).clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                self.edit.ignored_games.remove(i);
+            }
+            row(
+                ui,
+                tx.ignore_program,
+                Some(tx.ignore_note),
+                p,
+                false,
+                |ui| {
+                    if ui.button(tx.choose).clicked()
+                        && let Some(exe) = pick_program(tx.programs)
+                        && !self.edit.ignored_games.contains(&exe)
+                    {
+                        self.edit.extra_games.retain(|p| *p != exe);
+                        self.edit.ignored_games.push(exe);
+                    }
+                },
+            );
         });
 
         card(ui, tx.sec_files, p, |ui| {
@@ -884,6 +989,17 @@ impl Settings {
                     }
                 });
             }
+            row(ui, tx.name_by_game, None, p, false, |ui| {
+                switch(ui, &mut self.edit.name_by_game, p)
+            });
+            row(
+                ui,
+                tx.folder_per_game,
+                Some(tx.folder_per_game_note),
+                p,
+                false,
+                |ui| switch(ui, &mut self.edit.folder_per_game, p),
+            );
         });
 
         card(ui, tx.sec_general, p, |ui| {
@@ -894,8 +1010,54 @@ impl Settings {
             row(ui, tx.autostart, note, p, false, |ui| {
                 switch(ui, &mut self.edit.autostart, p)
             });
+            row(
+                ui,
+                tx.update_check,
+                Some(tx.update_check_note),
+                p,
+                false,
+                |ui| switch(ui, &mut self.edit.update_check, p),
+            );
+            self.version_row(ui, tx, p);
         });
         ui.add_space(16.0);
+    }
+
+    /// The running version, and "Check now" with its result below.
+    fn version_row(&mut self, ui: &mut egui::Ui, tx: &Text, p: &Palette) {
+        if let Some(found) = self.checking.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.update = Some(found);
+            self.checking = None;
+        }
+        let result = if self.checking.is_some() {
+            Some(tx.checking.to_string())
+        } else {
+            self.update.as_ref().map(|f| match f {
+                Found::Newer { version, .. } => tx.update_available.replace("{version}", version),
+                Found::Current => tx.up_to_date.to_string(),
+                Found::Failed(_) => tx.update_failed.to_string(),
+            })
+        };
+        let title = tx.version.replace("{version}", update::VERSION);
+        row(ui, &title, result.as_deref(), p, false, |ui| {
+            let check = ui.add_enabled(self.checking.is_none(), egui::Button::new(tx.check_now));
+            if check.clicked() {
+                let (done, rx) = std::sync::mpsc::channel();
+                let ctx = ui.ctx().clone();
+                let started = std::thread::Builder::new()
+                    .name("update check".into())
+                    .spawn(move || {
+                        let _ = done.send(update::check());
+                        ctx.request_repaint();
+                    });
+                self.checking = started.is_ok().then_some(rx);
+            }
+            if let Some(Found::Newer { url, .. }) = &self.update
+                && ui.button(tx.open_release).clicked()
+            {
+                update::open(url);
+            }
+        });
     }
 
     fn footer(&mut self, ui: &mut egui::Ui, tx: &Text, p: &Palette) {
@@ -1336,6 +1498,8 @@ pub fn run() {
             accent,
             icon: ctx.load_texture("app-icon", image, egui::TextureOptions::LINEAR),
             temporary: runs_from_temporary_folder(),
+            update: None,
+            checking: None,
         }
     });
 }
