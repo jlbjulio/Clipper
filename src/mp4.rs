@@ -227,6 +227,21 @@ impl Bits<'_> {
         (0..n).fold(0, |v, _| v << 1 | self.bit())
     }
 
+    fn ue(&mut self) -> Option<u32> {
+        let end = self.data.len() * 8;
+        let mut zeros = 0;
+        loop {
+            if self.at >= end || zeros == 32 {
+                return None;
+            }
+            if self.bit() == 1 {
+                break;
+            }
+            zeros += 1;
+        }
+        (self.at + zeros as usize <= end).then(|| (1 << zeros) - 1 + self.bits(zeros))
+    }
+
     /// AV1's uvlc().
     fn uvlc(&mut self) {
         let mut zeros = 0;
@@ -353,6 +368,127 @@ pub fn nal_units(annexb: &[u8]) -> Vec<&[u8]> {
 
 /// An H.264 SPS and PPS.
 pub type ParameterSets = (Vec<u8>, Vec<u8>);
+
+/// Some AMF drivers emit zero in the SPS even when the encoder requests BT.709.
+pub fn fix_h264_primaries(packet: &mut Vec<u8>) {
+    let Some(sps) = nal_units(packet).into_iter().find(|u| u[0] & 31 == 7) else {
+        return;
+    };
+    let mut data = rbsp(&sps[1..]);
+    let Some(at) = h264_primaries_bit(&data) else {
+        return;
+    };
+    let mut bits = Bits { data: &data, at };
+    if bits.bits(8) == 1 {
+        return;
+    }
+    for i in at..at + 8 {
+        let mask = 1 << (7 - i % 8);
+        if i == at + 7 {
+            data[i / 8] |= mask;
+        } else {
+            data[i / 8] &= !mask;
+        }
+    }
+    let offset = sps.as_ptr() as usize - packet.as_ptr() as usize;
+    let end = offset + sps.len();
+    let mut escaped = vec![sps[0]];
+    let mut zeros = 0;
+    for byte in data {
+        if zeros == 2 && byte <= 3 {
+            escaped.push(3);
+            zeros = 0;
+        }
+        escaped.push(byte);
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+    }
+    packet.splice(offset..end, escaped);
+}
+
+fn h264_primaries_bit(data: &[u8]) -> Option<usize> {
+    let profile = *data.first()?;
+    let mut r = Bits { data, at: 24 };
+    r.ue()?; // SPS id
+    if matches!(
+        profile,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma = r.ue()?;
+        if chroma == 3 {
+            r.bit(); // separate colour plane
+        }
+        r.ue()?; // luma depth
+        r.ue()?; // chroma depth
+        r.bit(); // transform bypass
+        if r.bit() == 1 {
+            for i in 0..if chroma == 3 { 12 } else { 8 } {
+                if r.bit() == 0 {
+                    continue;
+                }
+                let mut scale = 8i64;
+                for _ in 0..if i < 6 { 16 } else { 64 } {
+                    let code = i64::from(r.ue()?);
+                    let delta = if code % 2 == 0 {
+                        -code / 2
+                    } else {
+                        (code + 1) / 2
+                    };
+                    scale = (scale + delta).rem_euclid(256);
+                    if scale == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    r.ue()?; // frame-number precision
+    match r.ue()? {
+        0 => {
+            r.ue()?;
+        }
+        1 => {
+            r.bit();
+            r.ue()?;
+            r.ue()?;
+            let cycle = r.ue()?;
+            if cycle > 255 {
+                return None;
+            }
+            for _ in 0..cycle {
+                r.ue()?;
+            }
+        }
+        2 => {}
+        _ => return None,
+    }
+    r.ue()?; // reference frames
+    r.bit(); // gaps in frame numbers
+    r.ue()?; // coded width
+    r.ue()?; // coded height
+    if r.bit() == 0 {
+        r.bit(); // adaptive frame/field
+    }
+    r.bit(); // direct 8x8 inference
+    if r.bit() == 1 {
+        for _ in 0..4 {
+            r.ue()?; // crop offsets
+        }
+    }
+    if r.bit() == 0 {
+        return None; // no VUI
+    }
+    if r.bit() == 1 && r.bits(8) == 255 {
+        r.bits(32); // extended sample aspect ratio
+    }
+    if r.bit() == 1 {
+        r.bit(); // overscan
+    }
+    if r.bit() == 0 {
+        return None; // no video signal type
+    }
+    r.bits(4); // video format and full-range flag
+    (r.bit() == 1 && r.at + 24 <= data.len() * 8).then_some(r.at)
+}
 
 /// An encoder's Annex B access unit as an MP4 sample (4-byte lengths), with the SPS and PPS
 /// it carried. Parameter sets and delimiters stay out of the sample: they live in the sample
@@ -638,7 +774,14 @@ fn moov(tracks: &[Out], offsets: &[Vec<u64>], wide: bool, movie_length: u32) -> 
                         u32s(b, &[0, 0]);
                         b.extend_from_slice(if video { b"vide" } else { b"soun" });
                         u32s(b, &[0, 0, 0]);
-                        b.extend_from_slice(if video { b"Video\0" } else { b"Audio\0" });
+                        // Editors list the tracks by this name.
+                        let name: &[u8] = match t.entries[0].track {
+                            _ if video => b"Video\0",
+                            crate::audio::GAME => b"Game\0",
+                            crate::audio::MIC => b"Microphone\0",
+                            _ => b"Mix\0",
+                        };
+                        b.extend_from_slice(name);
                     });
                     put_box(b, b"minf", |b| {
                         if video {
@@ -893,6 +1036,22 @@ pub mod tests {
         0x03, 0x00, 0x5D, 0xA0, 0x02, 0x80, 0x80,
     ];
 
+    #[test]
+    fn amf_h264_sps_signals_bt709_primaries() {
+        let mut packet = vec![
+            0, 0, 0, 1, 0x67, 0x64, 0x04, 0x2a, 0xac, 0xd1, 0x40, 0x78, 0x02, 0x27, 0xe5, 0xff,
+            0xc0, 0x00, 0x40, 0x00, 0x50, 0x80, 0x00, 0x80, 0xa0, 0x00, 0x00, 0x03, 0x00, 0x20,
+            0x00, 0x00, 0x0f, 0x11, 0xe1, 0x10, 0x8c, 0xb0, 0, 0, 1, 0x68, 0xee, 0, 0, 1, 0x65,
+            0x55,
+        ];
+        let mut expected = packet.clone();
+        expected[22] = 0x80;
+        fix_h264_primaries(&mut packet);
+        assert_eq!(packet, expected);
+        fix_h264_primaries(&mut packet);
+        assert_eq!(packet, expected);
+    }
+
     fn hevc_sets() -> HevcSets {
         HevcSets {
             vps: vec![0x40, 0x01, 0x0C, 0x01],
@@ -1091,6 +1250,48 @@ pub mod tests {
         assert_eq!(t[1].stsd, t[2].stsd);
         assert_eq!(&t[0].stsd[12..16], b"avc1");
         assert!(find(&t[0].stsd[8..], &[b"avc1"]).len() == 1);
+    }
+
+    #[test]
+    fn the_mix_plays_by_default_and_separate_tracks_are_named_alternates() {
+        let t0 = 10 * TICKS;
+        let audio = |track: u8| Part {
+            codec: aac(),
+            entries: (0..40)
+                .map(|i| entry(track, t0 + i * AAC, AAC, true, 10))
+                .collect(),
+        };
+        let window = Window {
+            start: t0,
+            end: t0 + TICKS / 2,
+            video: Part {
+                codec: h264(),
+                entries: (0..30)
+                    .map(|i| entry(0, t0 + i * FRAME, FRAME, i == 0, 10))
+                    .collect(),
+            },
+            audio: vec![audio(1), audio(2), audio(3)],
+        };
+        let (file, _) = write(&window, "named");
+        let traks = find(&file, &[b"moov", b"trak"]);
+        let facts: Vec<(u32, u32, &[u8])> = traks
+            .iter()
+            .map(|trak| {
+                let tkhd = find(trak, &[b"tkhd"])[0];
+                let hdlr = find(trak, &[b"mdia", b"hdlr"])[0];
+                (be32(tkhd, 0) & 0xFF_FFFF, be32(tkhd, 32), &hdlr[24..])
+            })
+            .collect();
+        // Flags: 3 = enabled and in the movie, 2 = in the movie only; audio is alternate group 1.
+        assert_eq!(
+            facts,
+            [
+                (3, 0, &b"Video\0"[..]),
+                (3, 1, &b"Mix\0"[..]),
+                (2, 1, &b"Game\0"[..]),
+                (2, 1, &b"Microphone\0"[..]),
+            ]
+        );
     }
 
     #[test]

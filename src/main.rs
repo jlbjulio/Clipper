@@ -112,6 +112,51 @@ pub fn unique_path(
     path
 }
 
+/// `name` (a game's window title) made safe to start a file or folder name with: no characters
+/// Windows forbids, no trailing dots or spaces, no reserved device name (CON, COM1...), and
+/// short enough to leave room for the date and a deep folder.
+pub fn file_safe(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let short: String = clean
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(60)
+        .collect();
+    let safe = short.trim_end_matches(['.', ' ']);
+    let stem = safe
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|p| {
+            stem.strip_prefix(p).is_some_and(|n| {
+                matches!(
+                    n,
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        });
+    match safe {
+        "" => "Game".to_string(),
+        // In front: Windows ignores what follows a device name's dot.
+        _ if device => format!("_{safe}"),
+        _ => safe.to_string(),
+    }
+}
+
 /// Writes `path` through its `.part` sibling, which gets the real name only once `write`
 /// succeeded: a full disk or a crash never leaves a broken file under that name.
 pub fn write_through_part<E: From<std::io::Error>>(
@@ -206,6 +251,27 @@ mod tests {
         assert_eq!(restarts(&args(&["--restarted"])), 1);
         assert_eq!(restarts(&args(&["--restarted", "2"])), 2);
         assert_eq!(restarts(&args(&["--restarted", "junk"])), 1);
+    }
+
+    #[test]
+    fn game_names_become_safe_file_names() {
+        assert_eq!(file_safe("Counter-Strike 2"), "Counter-Strike 2");
+        assert_eq!(file_safe(r#"Half-Life: "Alyx" <VR>"#), "Half-Life Alyx VR");
+        assert_eq!(file_safe("a/b\\c|d?e*f\tg\n"), "a b c d e f g");
+        assert_eq!(file_safe("  Spaces...  . "), "Spaces");
+        assert_eq!(file_safe("???"), "Game");
+        assert_eq!(file_safe(""), "Game");
+        // Device names Windows reserves, with or without an extension or trailing dot.
+        assert_eq!(file_safe("con"), "_con");
+        assert_eq!(file_safe("NUL.txt"), "_NUL.txt");
+        assert_eq!(file_safe("COM1."), "_COM1");
+        assert_eq!(file_safe("lpt²"), "_lpt²");
+        assert_eq!(file_safe("Console"), "Console");
+        assert_eq!(file_safe("COM10"), "COM10");
+        // Long titles are cut on a character boundary.
+        let long = file_safe(&"é".repeat(200));
+        assert_eq!(long.chars().count(), 60);
+        assert!(file_safe(&format!("{}.", "x".repeat(59))).len() <= 60);
     }
 
     #[test]

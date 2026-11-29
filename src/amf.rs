@@ -332,6 +332,7 @@ pub struct AmfEnc {
     eof: bool,
     width: u32,
     height: u32,
+    codec: Codec,
     props: Props,
 }
 
@@ -414,6 +415,7 @@ impl AmfEnc {
                 eof: false,
                 width,
                 height,
+                codec,
                 props: props(codec),
             };
             let c = vt::<ContextVtbl>(context);
@@ -664,7 +666,10 @@ impl AmfEnc {
             let time = (d.get_pts)(data);
             let bytes = buffer_bytes(data);
             (d.release)(data);
-            bytes.map(|data| {
+            bytes.map(|mut data| {
+                if keyframe && self.codec == Codec::H264 {
+                    crate::mp4::fix_h264_primaries(&mut data);
+                }
                 Some(Packet {
                     data,
                     keyframe,

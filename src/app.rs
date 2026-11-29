@@ -241,6 +241,8 @@ struct App {
     /// What is being recorded, and the game's name when it is a game.
     target: Target,
     game: String,
+    /// What clips and screenshots are named after: the game, or "Desktop", made file-safe.
+    named: String,
     /// The monitor of the last desktop recording; screenshots follow the focus on their own.
     monitor: usize,
     fallback: usize,
@@ -382,6 +384,21 @@ impl App {
                 Target::Window(_) => log(&format!("recording the game: {game}")),
             }
         }
+        // Saves keep the last thing recorded in their names while nothing is.
+        match target {
+            Target::Window(_) => self.named = crate::file_safe(&game),
+            Target::Monitor(_) => self.named = "Desktop".to_string(),
+            Target::Idle => {}
+        }
+        let pid = match target {
+            Target::Window(h) => {
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(h as _, &mut pid) };
+                pid
+            }
+            _ => 0,
+        };
+        self.mixer.set_game(pid);
         self.target = target;
         self.game = game;
         self.games.follow(match target {
@@ -534,15 +551,8 @@ impl App {
         }
 
         set_autostart(self.cfg.autostart);
-        self.mixer
-            .system
-            .store(self.cfg.system_audio, std::sync::atomic::Ordering::Release);
-        self.mixer
-            .mic
-            .store(self.cfg.mic, std::sync::atomic::Ordering::Release);
+        self.mixer.apply(&self.cfg);
         let params_changed = params(&old) != params(&self.cfg);
-        *self.mixer.output.lock().unwrap() = self.cfg.system_device.clone();
-        *self.mixer.input.lock().unwrap() = self.cfg.mic_device.clone();
         self.rec.set_params(params(&self.cfg));
         let keys_changed = (old.clip_key, old.shot_key, old.pause_key)
             != (self.cfg.clip_key, self.cfg.shot_key, self.cfg.pause_key);
@@ -572,14 +582,24 @@ impl App {
         self.paused || self.asleep
     }
 
+    /// A new file name in `dir`, after the game (or "Desktop") and in its own folder when the
+    /// settings say so.
+    fn save_path(&mut self, dir: &Path, kind: &str, ext: &str) -> PathBuf {
+        let dir = if self.cfg.folder_per_game {
+            dir.join(&self.named)
+        } else {
+            dir.to_path_buf()
+        };
+        let prefix = if self.cfg.name_by_game {
+            self.named.as_str()
+        } else {
+            kind
+        };
+        unique_path(&dir, prefix, &stamp(), ext, &mut self.issued)
+    }
+
     fn save_clip(&mut self) {
-        let path = unique_path(
-            &self.cfg.clips_dir,
-            "Clip",
-            &stamp(),
-            "mp4",
-            &mut self.issued,
-        );
+        let path = self.save_path(&self.cfg.clips_dir.clone(), "Clip", "mp4");
         self.rec.save(now_ticks(), path);
     }
 
@@ -591,13 +611,7 @@ impl App {
             self.saved_tx.clone(),
             self.cfg.hdr_tonemap,
         );
-        let path = unique_path(
-            &self.cfg.shots_dir,
-            "Screenshot",
-            &stamp(),
-            "png",
-            &mut self.issued,
-        );
+        let path = self.save_path(&self.cfg.shots_dir.clone(), "Screenshot", "png");
         self.pending_shots += 1;
         thread::spawn(move || {
             let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
@@ -910,12 +924,8 @@ pub fn run() {
     let tray = Tray::new();
     let hwnd = tray.hwnd as usize;
 
-    let mixer = audio::Mixer::new(
-        cfg.system_audio,
-        cfg.mic,
-        &cfg.system_device,
-        &cfg.mic_device,
-    );
+    let mixer = audio::Mixer::default();
+    mixer.apply(&cfg);
     audio::spawn(mixer.clone());
     let (saved_tx, saved_rx) = mpsc::channel();
     let tx = saved_tx.clone();
@@ -955,6 +965,7 @@ pub fn run() {
         session: None,
         target: Target::Idle,
         game: String::new(),
+        named: "Desktop".to_string(),
         monitor,
         fallback,
         candidate: (Target::Idle, 0),
