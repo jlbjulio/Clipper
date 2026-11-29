@@ -18,22 +18,30 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::Interface;
 
 use crate::capture::{Gpu, bgra_texture, copy_picture, nv12_texture};
+use crate::config::Codec;
 
 /// Converted frames waiting for, or being read by, the encoder thread. A capture that finds all
 /// of them busy drops its frame instead of waiting.
 pub const SLOTS: usize = 3;
 
-/// The largest picture every H.264 encoder takes (level 5.1).
-const MAX: (u32, u32) = (4096, 2304);
+/// The largest picture every encoder of `codec` takes: H.264 level 5.1 is 4096 wide on most
+/// GPUs, HEVC and AV1 encoders go to 8K.
+fn max_size(codec: Codec) -> (u32, u32) {
+    match codec {
+        Codec::H264 => (4096, 2304),
+        Codec::Hevc | Codec::Av1 => (8192, 4320),
+    }
+}
 
-/// The recording size for a source of `size`: the same, made even and shrunk to what H.264
-/// encoders accept.
-pub fn canvas(size: (u32, u32)) -> (u32, u32) {
+/// The recording size for a source of `size`: the same, made even and shrunk (shape kept) to
+/// what `codec`'s encoders accept, so a 5120x1440 monitor still records in H.264.
+pub fn canvas(size: (u32, u32), codec: Codec) -> (u32, u32) {
     let size = (size.0.max(2) & !1, size.1.max(2) & !1);
-    if size.0 <= MAX.0 && size.1 <= MAX.1 {
+    let max = max_size(codec);
+    if size.0 <= max.0 && size.1 <= max.1 {
         return size;
     }
-    let r = fit(size, MAX);
+    let r = fit(size, max);
     ((r.right - r.left) as u32, (r.bottom - r.top) as u32)
 }
 
@@ -294,10 +302,16 @@ mod tests {
     }
 
     #[test]
-    fn the_recording_size_is_even_and_within_h264_limits() {
-        assert_eq!(canvas((1921, 1081)), (1920, 1080));
-        assert_eq!(canvas((5120, 1440)), (4096, 1152));
-        assert_eq!(canvas((3840, 2160)), (3840, 2160));
+    fn the_recording_size_is_even_and_within_the_codecs_limits() {
+        assert_eq!(canvas((1921, 1081), Codec::H264), (1920, 1080));
+        assert_eq!(canvas((5120, 1440), Codec::H264), (4096, 1152));
+        assert_eq!(canvas((3840, 2160), Codec::H264), (3840, 2160));
+        // A tall 4K portrait monitor fits by height.
+        assert_eq!(canvas((2160, 3840), Codec::H264), (1296, 2304));
+        // HEVC and AV1 keep a super-ultrawide monitor's full size, up to 8K.
+        assert_eq!(canvas((5120, 1440), Codec::Hevc), (5120, 1440));
+        assert_eq!(canvas((7680, 2160), Codec::Av1), (7680, 2160));
+        assert_eq!(canvas((10240, 2880), Codec::Hevc), (8192, 2304));
     }
 
     #[test]

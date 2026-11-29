@@ -22,9 +22,9 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
 use crate::audio::{Mixer, RATE};
 use crate::capture::Gpu;
-use crate::config::Quality;
+use crate::config::{self, Quality};
 use crate::convert::{self, Converter, SLOTS};
-use crate::encoder::{self, AAC_CONFIG, AudioEncoder, Packet, VideoEncoder};
+use crate::encoder::{self, AAC_CONFIG, AudioEncoder, Backend, Packet, VideoEncoder};
 use crate::log;
 use crate::mp4::{self, Codec};
 use crate::ring::{self, Ring, VIDEO};
@@ -32,6 +32,9 @@ use crate::ring::{self, Ring, VIDEO};
 /// How long to wait before building an encoder again after one failed, so a broken driver
 /// costs one attempt a second instead of one per frame.
 const RETRY: Duration = Duration::from_secs(1);
+/// How long frames may go into the video encoder with no packet coming out before it counts
+/// as stuck rather than recording.
+const STALL: i64 = 2 * TICKS;
 /// `TimeSpan` units (100 ns) per second.
 pub const TICKS: i64 = 10_000_000;
 /// How long after the keypress a save waits for the frames and sound captured before it to
@@ -51,6 +54,8 @@ pub struct Params {
     pub quality: Quality,
     /// Overrides `quality` when non-zero.
     pub bitrate_kbps: u32,
+    /// The video format asked for; the GPU may record H.264 instead.
+    pub codec: config::Codec,
 }
 
 impl Params {
@@ -64,7 +69,8 @@ impl Params {
 
     /// Whether moving from `self` to `new` needs a new encoder: the clip length does not.
     fn encoding_differs(&self, new: &Params) -> bool {
-        (self.fps, self.quality, self.bitrate_kbps) != (new.fps, new.quality, new.bitrate_kbps)
+        (self.fps, self.quality, self.bitrate_kbps, self.codec)
+            != (new.fps, new.quality, new.bitrate_kbps, new.codec)
     }
 }
 
@@ -96,15 +102,21 @@ impl Convert for Converter {
 /// Starts the video encoder for a pipeline, on the encoder thread: `(params, bitrate)`.
 pub type StartVideo = Box<dyn FnOnce(&Params, u32) -> Result<Box<dyn VideoEncoder>, String> + Send>;
 
+/// A video pipeline about to start: the converter, how to start its encoder, and what it
+/// records: the settings (a software encoder records less), size and format.
+pub struct Pipeline {
+    pub conv: Box<dyn Convert>,
+    pub start: StartVideo,
+    pub params: Params,
+    pub canvas: (u32, u32),
+    pub codec: config::Codec,
+}
+
 /// What builds converters and encoders: the GPU in the app, fakes in tests.
 pub trait Factory: Send + Sync {
-    /// The settings actually recorded (a software encoder records less).
-    fn limit(&self, p: Params) -> Params {
-        p
-    }
-    /// A converter for a `canvas`-sized recording, and how to start its encoder. Runs on the
-    /// capture thread, so it must be quick.
-    fn pipeline(&self, canvas: (u32, u32)) -> Result<(Box<dyn Convert>, StartVideo), String>;
+    /// A pipeline recording `p` from a source of `size`. Runs on the capture thread, so it
+    /// must be quick.
+    fn pipeline(&self, p: Params, size: (u32, u32)) -> Result<Pipeline, String>;
     fn audio(&self) -> Result<Box<dyn AudioEncoder>, String>;
     /// Moves encoding to `gpu`; true when that is a change.
     fn set_gpu(&self, _gpu: Arc<Gpu>) -> bool {
@@ -125,6 +137,8 @@ struct Video {
     frame: i64,
     next_due: i64,
     first: Option<i64>,
+    /// The newest frame that reached the pipeline, kept or not.
+    newest: i64,
 }
 
 struct Audio {
@@ -149,6 +163,8 @@ struct Shared {
     video_start: AtomicI64,
     /// Where the newest AAC packet in the ring ends; `i64::MIN` while no sound is recorded.
     audio_mark: AtomicI64,
+    /// The time of the newest video packet in the ring; `i64::MIN` while none.
+    video_mark: AtomicI64,
     /// Encoder threads still running (a stopped one drains its last packets).
     threads: AtomicUsize,
 }
@@ -301,6 +317,7 @@ impl Recorder {
             bitrate: AtomicU32::new(0),
             video_start: AtomicI64::new(0),
             audio_mark: AtomicI64::new(i64::MIN),
+            video_mark: AtomicI64::new(i64::MIN),
             threads: AtomicUsize::new(0),
         });
         let saver = shared.clone();
@@ -422,6 +439,7 @@ impl Recorder {
             }
         }
         let v = guard.as_mut().unwrap();
+        v.newest = v.newest.max(ts);
         // Cap the frame rate on high-refresh monitors. Half a frame of slack keeps content that a
         // 144 Hz display presents at uneven 14/21 ms intervals; the average stays on target.
         if v.first.is_some() && ts < v.next_due - v.frame / 2 {
@@ -433,7 +451,9 @@ impl Recorder {
         }
         let slot = v.next;
         if let Err(e) = convert(v.conv.as_mut(), slot) {
+            // A reset GPU fails every frame from here on: rebuild instead of logging each one.
             log(&format!("frame conversion failed: {e}"));
+            v.dead.store(true, Ordering::Release);
             return;
         }
         v.next = (slot + 1) % SLOTS;
@@ -454,9 +474,17 @@ impl Recorder {
     }
 
     fn start_video(&self, picture: (u32, u32)) -> Result<Video, String> {
-        let p = self.shared.factory.limit(*self.params.lock().unwrap());
-        let canvas = convert::canvas(self.canvas.lock().unwrap().unwrap_or(picture));
-        let (conv, start) = self.shared.factory.pipeline(canvas)?;
+        let size = self.canvas.lock().unwrap().unwrap_or(picture);
+        let Pipeline {
+            conv,
+            start,
+            params: p,
+            canvas,
+            codec,
+        } = self
+            .shared
+            .factory
+            .pipeline(*self.params.lock().unwrap(), size)?;
         let bitrate = p.bitrate(canvas);
         let (tx, rx) = mpsc::channel();
         let busy = Arc::new(AtomicUsize::new(0));
@@ -471,7 +499,15 @@ impl Recorder {
                 )
             }
             .is_ok();
-            encode_video(&shared, start, &p, bitrate, canvas, rx, &b, &d);
+            let out = VideoOut {
+                canvas,
+                codec,
+                frame: TICKS / p.fps.max(1) as i64,
+                description: None,
+                session: 0,
+                need_key: true,
+            };
+            encode_video(&shared, start, &p, bitrate, out, rx, &b, &d);
             shared.threads.fetch_sub(1, Ordering::AcqRel);
             if com {
                 unsafe { windows::Win32::System::Com::CoUninitialize() };
@@ -486,6 +522,19 @@ impl Recorder {
             frame: TICKS / p.fps.max(1) as i64,
             next_due: 0,
             first: None,
+            newest: i64::MIN,
+        })
+    }
+
+    /// True while the video encoder turns frames into packets: one came out since it started,
+    /// and frames are not piling up without packets. A still screen sends no frames and still
+    /// counts; a failed or stuck encoder, or none yet, does not.
+    pub fn recording(&self) -> bool {
+        let mark = self.shared.video_mark.load(Ordering::Acquire);
+        self.video.lock().unwrap().as_ref().is_some_and(|v| {
+            !v.dead.load(Ordering::Acquire)
+                && v.first.is_some_and(|first| mark >= first)
+                && v.newest - mark < STALL
         })
     }
 
@@ -633,7 +682,7 @@ fn encode_video(
     start: StartVideo,
     p: &Params,
     bitrate: u32,
-    canvas: (u32, u32),
+    mut out: VideoOut,
     frames: Receiver<(usize, i64)>,
     busy: &AtomicUsize,
     dead: &AtomicBool,
@@ -651,13 +700,6 @@ fn encode_video(
             dead.store(true, Ordering::Release);
             return;
         }
-    };
-    let mut out = VideoOut {
-        canvas,
-        frame: TICKS / p.fps.max(1) as i64,
-        codec: None,
-        session: 0,
-        need_key: true,
     };
     loop {
         let result = match frames.recv_timeout(Duration::from_millis(20)) {
@@ -692,43 +734,79 @@ fn encode_video(
 /// Turns an encoder session's packets into ring entries.
 struct VideoOut {
     canvas: (u32, u32),
+    codec: config::Codec,
     frame: i64,
-    codec: Option<Codec>,
+    /// The sample description of the packets stored last.
+    description: Option<Codec>,
     session: u32,
     /// Until a keyframe is stored, later frames cannot be decoded: skip them.
     need_key: bool,
 }
 
 impl VideoOut {
+    /// The packet as an MP4 sample, and the sample description its parameter sets give; a
+    /// keyframe without them uses the encoder's.
+    fn sample(&self, p: &Packet, enc: &dyn VideoEncoder) -> (Vec<u8>, Option<Codec>) {
+        let (width, height) = (self.canvas.0 as u16, self.canvas.1 as u16);
+        let header = || p.keyframe.then(|| enc.header()).flatten();
+        match self.codec {
+            config::Codec::H264 => {
+                let (sample, sets) = mp4::h264_sample(&p.data);
+                let sets = sets.or_else(|| mp4::h264_sample(&header()?).1);
+                let description =
+                    sets.filter(|(sps, _)| sps.len() >= 4)
+                        .map(|(sps, pps)| Codec::H264 {
+                            width,
+                            height,
+                            sps,
+                            pps,
+                        });
+                (sample, description)
+            }
+            config::Codec::Hevc => {
+                let (sample, sets) = mp4::hevc_sample(&p.data);
+                let sets = sets.or_else(|| mp4::hevc_sample(&header()?).1);
+                let description = sets.map(|sets| Codec::Hevc {
+                    width,
+                    height,
+                    sets,
+                });
+                (sample, description)
+            }
+            config::Codec::Av1 => {
+                let (sample, sequence) = mp4::av1_sample(&p.data);
+                let sequence = sequence.or_else(|| mp4::av1_sample(&header()?).1);
+                let description = sequence.map(|sequence| Codec::Av1 {
+                    width,
+                    height,
+                    sequence,
+                });
+                (sample, description)
+            }
+        }
+    }
+
     fn write(&mut self, shared: &Shared, enc: &dyn VideoEncoder, packets: Vec<Packet>) {
         for p in packets {
-            let (sample, sets) = mp4::h264_sample(&p.data);
-            let sets = sets.or_else(|| {
-                p.keyframe
-                    .then(|| enc.header().and_then(|h| mp4::h264_sample(&h).1))
-                    .flatten()
-            });
-            if let Some((sps, pps)) = sets.filter(|(sps, _)| sps.len() >= 4) {
-                let codec = Codec::H264 {
-                    width: self.canvas.0 as u16,
-                    height: self.canvas.1 as u16,
-                    sps,
-                    pps,
+            let (sample, description) = self.sample(&p, enc);
+            if let Some(description) = description
+                && self.description.as_ref() != Some(&description)
+            {
+                let Some(session) = shared.session(description.clone()) else {
+                    continue;
                 };
-                if self.codec.as_ref() != Some(&codec) {
-                    let Some(session) = shared.session(codec.clone()) else {
-                        continue;
-                    };
-                    self.session = session;
-                    self.codec = Some(codec);
-                }
+                self.session = session;
+                self.description = Some(description);
             }
-            if self.codec.is_none() || (self.need_key && !p.keyframe) || sample.is_empty() {
+            if self.description.is_none() || (self.need_key && !p.keyframe) || sample.is_empty() {
                 continue;
             }
             let stored =
                 shared.append(VIDEO, self.session, p.time, self.frame, p.keyframe, &sample);
             self.need_key = !stored;
+            if stored {
+                shared.video_mark.fetch_max(p.time, Ordering::AcqRel);
+            }
         }
     }
 }
@@ -771,44 +849,53 @@ pub struct Hardware {
 
 impl Hardware {
     pub fn new(gpu: Arc<Gpu>) -> Self {
+        // Probed here, on the tray thread, rather than by the first frame's capture callback.
+        encoder::caps(&gpu);
         Self {
             gpu: Mutex::new(gpu),
         }
     }
+}
 
-    fn software(gpu: &Gpu) -> bool {
-        gpu.software || !crate::capture::hardware_encoder()
+/// The settings `choice` records: CPU encoding is kept light enough to leave the game its
+/// processor.
+fn limit(mut p: Params, (backend, _): encoder::Choice) -> Params {
+    if backend == Backend::MfSoftware {
+        p.fps = p.fps.min(30);
+        p.quality = Quality::Low;
+        p.bitrate_kbps = 0;
     }
+    p
 }
 
 impl Factory for Hardware {
-    fn limit(&self, mut p: Params) -> Params {
-        if Self::software(&self.gpu.lock().unwrap()) {
-            // CPU encoding: keep it light enough to leave the game its processor.
-            p.fps = p.fps.min(30);
-            p.quality = Quality::Low;
-            p.bitrate_kbps = 0;
-        }
-        p
-    }
-
-    fn pipeline(&self, canvas: (u32, u32)) -> Result<(Box<dyn Convert>, StartVideo), String> {
+    fn pipeline(&self, p: Params, size: (u32, u32)) -> Result<Pipeline, String> {
         let gpu = self.gpu.lock().unwrap().clone();
+        let choice = encoder::choose(&gpu, p.codec);
+        let (params, codec) = (limit(p, choice), choice.1);
+        let canvas = convert::canvas(size, codec);
         let conv = Converter::new(gpu.clone(), canvas)?;
         let slots = conv.slots();
         let start: StartVideo = Box::new(move |p, bitrate| {
-            let backend = encoder::backend(&gpu);
-            let (enc, used) = encoder::video(&gpu, slots, backend, canvas, p.fps, bitrate)?;
+            let enc = encoder::video(&gpu, slots, choice, canvas, p.fps, bitrate)
+                .map_err(|e| format!("{e} ({choice:?})"))?;
             log(&format!(
-                "encoding {}x{} at {} fps, {} kbps with {used:?}",
+                "encoding {}x{} at {} fps, {} kbps: {codec:?} with {:?}",
                 canvas.0,
                 canvas.1,
                 p.fps,
-                bitrate / 1000
+                bitrate / 1000,
+                choice.0
             ));
             Ok(enc)
         });
-        Ok((Box::new(conv), start))
+        Ok(Pipeline {
+            conv: Box::new(conv),
+            start,
+            params,
+            canvas,
+            codec,
+        })
     }
 
     fn audio(&self) -> Result<Box<dyn AudioEncoder>, String> {
@@ -816,8 +903,10 @@ impl Factory for Hardware {
     }
 
     fn set_gpu(&self, gpu: Arc<Gpu>) -> bool {
+        encoder::caps(&gpu);
         let mut current = self.gpu.lock().unwrap();
         !Arc::ptr_eq(&current, &gpu) && {
+            encoder::forget_failures();
             *current = gpu;
             true
         }
@@ -868,15 +957,24 @@ mod tests {
     }
 
     /// A fake H.264 encoder: a keyframe (with SPS/PPS that carry the bitrate, so two settings
-    /// give two codec descriptions) every `gop` frames.
+    /// give two codec descriptions) every `gop` frames. It can fail at a frame, as on a GPU
+    /// that was reset, or stop putting out packets from one on, as a hung driver.
     struct FakeVideo {
         n: u64,
         gop: u64,
         tag: u8,
+        fail_at: Option<u64>,
+        stall_at: Option<u64>,
     }
 
     impl VideoEncoder for FakeVideo {
         fn encode(&mut self, _slot: usize, time: i64) -> Result<Vec<Packet>, String> {
+            if self.fail_at == Some(self.n) {
+                return Err("DXGI_ERROR_DEVICE_REMOVED".into());
+            }
+            if self.stall_at.is_some_and(|at| self.n >= at) {
+                return Ok(Vec::new());
+            }
             let key = self.n.is_multiple_of(self.gop);
             self.n += 1;
             let mut data = Vec::new();
@@ -941,18 +1039,29 @@ mod tests {
 
     struct Fakes {
         audio_built: AtomicUsize,
+        /// How the next video encoder fails: (at frame, stalls from frame).
+        trouble: Mutex<(Option<u64>, Option<u64>)>,
     }
 
     impl Factory for Fakes {
-        fn pipeline(&self, _: (u32, u32)) -> Result<(Box<dyn Convert>, StartVideo), String> {
-            let start: StartVideo = Box::new(|p, bitrate| {
+        fn pipeline(&self, p: Params, size: (u32, u32)) -> Result<Pipeline, String> {
+            let (fail_at, stall_at) = std::mem::take(&mut *self.trouble.lock().unwrap());
+            let start: StartVideo = Box::new(move |p, bitrate| {
                 Ok(Box::new(FakeVideo {
                     n: 0,
                     gop: p.fps as u64,
                     tag: (bitrate / 1_000_000) as u8,
+                    fail_at,
+                    stall_at,
                 }) as Box<dyn VideoEncoder>)
             });
-            Ok((Box::new(NoConvert), start))
+            Ok(Pipeline {
+                conv: Box::new(NoConvert),
+                start,
+                params: p,
+                canvas: convert::canvas(size, p.codec),
+                codec: p.codec,
+            })
         }
         fn audio(&self) -> Result<Box<dyn AudioEncoder>, String> {
             self.audio_built.fetch_add(1, Ordering::AcqRel);
@@ -973,6 +1082,16 @@ mod tests {
     const T0: i64 = 1_000_000 * TICKS;
     const FRAME: i64 = TICKS / 30;
 
+    fn params(clip_secs: u32, bitrate_kbps: u32) -> Params {
+        Params {
+            clip_secs,
+            fps: 30,
+            quality: Quality::Medium,
+            bitrate_kbps,
+            codec: config::Codec::H264,
+        }
+    }
+
     impl Rig {
         fn new(name: &str, clip_secs: u32) -> Self {
             let dir =
@@ -983,16 +1102,12 @@ mod tests {
             let (tx, saved) = mpsc::channel();
             let factory = Arc::new(Fakes {
                 audio_built: AtomicUsize::new(0),
+                trouble: Mutex::default(),
             });
             let rec = Recorder::new(
                 factory.clone(),
                 dir.join("buffer"),
-                Params {
-                    clip_secs,
-                    fps: 30,
-                    quality: Quality::Medium,
-                    bitrate_kbps: 8_000,
-                },
+                params(clip_secs, 8_000),
                 Arc::new(move || c.load(Ordering::Acquire)),
                 move |o| {
                     let _ = tx.send(o);
@@ -1099,12 +1214,7 @@ mod tests {
         let end = rig.now();
         rig.rec.save(end, rig.dir.join("a.mp4"));
         // A longer clip setting and more frames right after the keypress change nothing.
-        rig.rec.set_params(Params {
-            clip_secs: 60,
-            fps: 30,
-            quality: Quality::Medium,
-            bitrate_kbps: 8_000,
-        });
+        rig.rec.set_params(params(60, 8_000));
         rig.play(end + 2 * TICKS, true);
         let (file, length) = rig.saved_clip();
         assert_eq!(length, 10 * TICKS);
@@ -1137,12 +1247,7 @@ mod tests {
     fn new_encoding_settings_keep_the_newer_encoder_and_report_its_length() {
         let rig = Rig::new("session", 30);
         rig.play(T0 + 20 * TICKS, true);
-        rig.rec.set_params(Params {
-            clip_secs: 30,
-            fps: 30,
-            quality: Quality::Medium,
-            bitrate_kbps: 20_000,
-        });
+        rig.rec.set_params(params(30, 20_000));
         rig.play(T0 + 25 * TICKS, true);
         let (file, length) = rig.save("session.mp4");
         // The new encoder's stream has another SPS: the clip is its 5 s, not a mix.
@@ -1151,12 +1256,7 @@ mod tests {
         assert_eq!(find(&t[0].stsd[8..], &[b"avc1"]).len(), 1);
         assert!(t[0].stsd.windows(5).any(|w| w == [0x67, 100, 0, 40, 20]));
         // The same settings again join with what came before.
-        rig.rec.set_params(Params {
-            clip_secs: 30,
-            fps: 30,
-            quality: Quality::Medium,
-            bitrate_kbps: 20_000,
-        });
+        rig.rec.set_params(params(30, 20_000));
         rig.rec.restart();
         rig.play(T0 + 30 * TICKS, true);
         let (_, length) = rig.save("joined.mp4");
@@ -1201,6 +1301,47 @@ mod tests {
         let (_, length) = rig.save("after.mp4");
         assert_eq!(length, 5 * TICKS);
     }
+
+    #[test]
+    fn recording_is_reported_only_while_the_encoder_produces() {
+        let rig = Rig::new("state", 30);
+        assert!(!rig.rec.recording(), "nothing encoded yet");
+        // The GPU resets at the 71st frame: the encoder fails as every call on a removed device
+        // does.
+        *rig.factory.trouble.lock().unwrap() = (Some(70), None);
+        rig.play(T0 + 2 * TICKS, true);
+        assert!(rig.rec.recording());
+        rig.play(T0 + 4 * TICKS, false);
+        assert!(rig.rec.recording(), "a still screen is still recording");
+        rig.play(T0 + 4 * TICKS + 30 * FRAME, true);
+        assert!(!rig.rec.recording(), "the failed encoder is not");
+        // With the screen still, nothing would start a new encoder: a second later the
+        // recorder asks for a fresh capture, once, which is when the app reopens the GPU.
+        assert!(!rig.rec.wants_frame());
+        thread::sleep(RETRY + Duration::from_millis(100));
+        assert!(rig.rec.wants_frame());
+        assert!(!rig.rec.wants_frame());
+        rig.play(T0 + 6 * TICKS, true);
+        assert!(rig.rec.recording(), "the new encoder records");
+        let (_, length) = rig.save("recovered.mp4");
+        assert!(length > TICKS, "{length}");
+    }
+
+    #[test]
+    fn a_stuck_encoder_is_not_recording() {
+        let rig = Rig::new("stuck", 30);
+        // From 2 s on, frames go in and nothing comes out.
+        *rig.factory.trouble.lock().unwrap() = (None, Some(60));
+        rig.play(T0 + TICKS, true);
+        assert!(rig.rec.recording());
+        rig.play(T0 + 3 * TICKS, true);
+        assert!(
+            rig.rec.recording(),
+            "a moment without packets is not stuck yet"
+        );
+        rig.play(T0 + 5 * TICKS, true);
+        assert!(!rig.rec.recording());
+    }
 }
 
 /// The real pipeline on this PC's GPUs, headless: a moving test picture through the converter
@@ -1211,36 +1352,40 @@ mod tests {
 mod smoke {
     use super::*;
     use crate::capture::bgra_texture;
-    use crate::encoder::Backend;
+    use crate::config::Codec as Format;
     use windows::Win32::Graphics::Direct3D11::D3D11_BOX;
     use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFStartup};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
-    /// Hardware with one encoder forced, failing instead of falling back.
+    /// Hardware with one encoder and format forced, failing instead of falling back.
     struct Forced {
         gpu: Arc<Gpu>,
-        backend: Backend,
+        choice: encoder::Choice,
     }
 
     impl Factory for Forced {
-        fn pipeline(&self, canvas: (u32, u32)) -> Result<(Box<dyn Convert>, StartVideo), String> {
-            let conv = Converter::new(self.gpu.clone(), canvas)?;
-            let (gpu, slots, backend) = (self.gpu.clone(), conv.slots(), self.backend);
-            let start: StartVideo = Box::new(move |p, bitrate| {
-                match encoder::video(&gpu, slots, backend, canvas, p.fps, bitrate)? {
-                    (enc, used) if used == backend => Ok(enc),
-                    (_, used) => Err(format!("{backend:?} fell back to {used:?}")),
-                }
-            });
-            Ok((Box::new(conv), start))
+        fn pipeline(&self, p: Params, size: (u32, u32)) -> Result<Pipeline, String> {
+            let (gpu, choice) = (self.gpu.clone(), self.choice);
+            let canvas = convert::canvas(size, choice.1);
+            let conv = Converter::new(gpu.clone(), canvas)?;
+            let slots = conv.slots();
+            Ok(Pipeline {
+                conv: Box::new(conv),
+                start: Box::new(move |p, bitrate| {
+                    encoder::video(&gpu, slots, choice, canvas, p.fps, bitrate)
+                }),
+                params: limit(p, choice),
+                canvas,
+                codec: choice.1,
+            })
         }
         fn audio(&self) -> Result<Box<dyn AudioEncoder>, String> {
             Ok(Box::new(encoder::Aac::new()?))
         }
     }
 
-    fn run(gpu: Arc<Gpu>, backend: Backend, out: PathBuf) -> Outcome {
-        let fps = if backend == Backend::MfSoftware {
+    fn run(gpu: Arc<Gpu>, choice: encoder::Choice, out: PathBuf) -> Outcome {
+        let fps = if choice.0 == Backend::MfSoftware {
             30
         } else {
             60
@@ -1249,7 +1394,7 @@ mod smoke {
         let rec = Recorder::new(
             Arc::new(Forced {
                 gpu: gpu.clone(),
-                backend,
+                choice,
             }),
             std::env::temp_dir().join(format!("clipper-smoke-ring-{}", std::process::id())),
             Params {
@@ -1257,6 +1402,7 @@ mod smoke {
                 fps,
                 quality: Quality::Medium,
                 bitrate_kbps: 0,
+                codec: choice.1,
             },
             Arc::new(crate::now_ticks),
             move |o| {
@@ -1348,26 +1494,30 @@ mod smoke {
         let mut failed = Vec::new();
         for name in crate::capture::adapters() {
             let gpu = Arc::new(Gpu::new(&name).unwrap());
-            let direct = match gpu.vendor {
-                0x10DE => Some(Backend::Nvenc),
-                0x1002 => Some(Backend::Amf),
-                _ => None,
+            let caps = encoder::caps(&gpu);
+            let (vendor, direct) = match gpu.vendor {
+                0x10DE => ("nvidia", Some(Backend::Nvenc)),
+                0x1002 => ("amd", Some(Backend::Amf)),
+                _ => ("other", None),
             };
-            let backends = direct
-                .into_iter()
-                .chain([Backend::MfHardware, Backend::MfSoftware]);
-            for backend in backends {
-                let vendor = match gpu.vendor {
-                    0x10DE => "nvidia",
-                    0x1002 => "amd",
-                    _ => "other",
-                };
-                let tag = format!("{vendor}-{backend:?}");
+            println!("{name}: {caps:?}");
+            let mut choices = Vec::new();
+            for (i, &format) in Format::ALL.iter().enumerate() {
+                if let Some(direct) = direct.filter(|_| caps.direct[i]) {
+                    choices.push((direct, format));
+                }
+                if caps.mf[i] {
+                    choices.push((Backend::MfHardware, format));
+                }
+            }
+            choices.push((Backend::MfSoftware, Format::H264));
+            for choice in choices {
+                let tag = format!("{vendor}-{:?}-{:?}", choice.0, choice.1);
                 if std::env::var("CLIPPER_SMOKE_ONLY").is_ok_and(|only| !tag.contains(&only)) {
                     continue;
                 }
                 let out = dir.join(format!("{tag}.mp4"));
-                let result = run(gpu.clone(), backend, out);
+                let result = run(gpu.clone(), choice, out);
                 println!("{tag}: {result:?}");
                 if result.is_err() {
                     failed.push(tag);

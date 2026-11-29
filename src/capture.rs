@@ -35,12 +35,8 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
     IWICImagingFactory, WICBitmapEncoderNoCache,
 };
-use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFDXGIDeviceManager, MFCreateDXGIDeviceManager, MFMediaType_Video,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
-};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -60,6 +56,8 @@ pub struct Gpu {
     pub vendor: u32,
     /// Windows' software rasterizer (no usable GPU): frames have to be encoded on the CPU.
     pub software: bool,
+    /// What its encoders can do, probed on first use (see `encoder::caps`).
+    pub caps: OnceLock<crate::encoder::Caps>,
 }
 
 // The device is multithread-protected and Media Foundation objects are free-threaded.
@@ -94,41 +92,6 @@ fn adapter_name(a: &IDXGIAdapter1) -> String {
 /// graphics driver, and how the no-GPU path is tested on machines that have one.
 pub fn software_only() -> bool {
     std::env::var_os("CLIPPER_SOFTWARE").is_some_and(|v| v == "1")
-}
-
-/// Whether any hardware H.264 encoder is installed. Without one, Media Foundation falls back to
-/// Windows' software encoder, and recording is scaled down to keep the CPU free.
-pub fn hardware_encoder() -> bool {
-    static FOUND: OnceLock<bool> = OnceLock::new();
-    *FOUND.get_or_init(|| {
-        if software_only() {
-            return false;
-        }
-        let output = MFT_REGISTER_TYPE_INFO {
-            guidMajorType: MFMediaType_Video,
-            guidSubtype: MFVideoFormat_H264,
-        };
-        let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
-        let mut count = 0u32;
-        unsafe {
-            let found = MFTEnumEx(
-                MFT_CATEGORY_VIDEO_ENCODER,
-                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-                None,
-                Some(&output),
-                &mut list,
-                &mut count,
-            )
-            .is_ok();
-            for i in 0..count as usize {
-                drop(std::ptr::read(list.add(i)));
-            }
-            if !list.is_null() {
-                CoTaskMemFree(Some(list as _));
-            }
-            found && count > 0
-        }
-    })
 }
 
 /// Names of the GPUs that can capture and encode, for the settings window.
@@ -225,8 +188,15 @@ impl Gpu {
                 name,
                 vendor,
                 software,
+                caps: OnceLock::new(),
             })
         }
+    }
+
+    /// True once the driver reset or removed the device (a TDR, a driver update, the GPU
+    /// unplugged): nothing made on it works again, and a new `Gpu` must replace it.
+    pub fn removed(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
     }
 }
 
@@ -375,7 +345,7 @@ pub fn bgra_texture(
     height: u32,
 ) -> std::result::Result<ID3D11Texture2D, String> {
     texture(
-        gpu,
+        &gpu.device,
         width,
         height,
         DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -390,7 +360,7 @@ pub fn nv12_texture(
     height: u32,
 ) -> std::result::Result<ID3D11Texture2D, String> {
     texture(
-        gpu,
+        &gpu.device,
         width,
         height,
         DXGI_FORMAT_NV12,
@@ -398,8 +368,8 @@ pub fn nv12_texture(
     )
 }
 
-fn texture(
-    gpu: &Gpu,
+pub fn texture(
+    device: &ID3D11Device,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -421,8 +391,7 @@ fn texture(
         MiscFlags: 0,
     };
     let mut tex = None;
-    unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut tex)) }
-        .map_err(|e| e.to_string())?;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }.map_err(|e| e.to_string())?;
     tex.ok_or_else(|| "texture creation returned nothing".to_string())
 }
 
@@ -456,28 +425,42 @@ pub fn source_size(source: Source) -> Result<(u32, u32)> {
     Ok((size.Width as u32, size.Height as u32))
 }
 
-/// Starts capturing `source`; `on_frame` gets each new frame, its QPC timestamp (100 ns units)
-/// and the size of the picture in it. The current image arrives right away; after that, frames
-/// only come on changes.
+/// Starts capturing `source`; `on_frame` gets each new frame (BGRA), its QPC timestamp (100 ns
+/// units) and the size of the picture in it. The current image arrives right away; after that,
+/// frames only come on changes.
 ///
 /// The picture sits in the frame's top-left corner and can be smaller than the frame: a window's
 /// capture item counts its invisible resize borders, the delivered content does not. Its size is
 /// rounded down to even numbers, as H.264 needs.
+///
+/// With `hdr_white` (an HDR monitor's SDR white level, see `hdr_white`), frames are captured in
+/// 16-bit float and tone-mapped to SDR on the GPU before `on_frame` sees them.
 pub fn start(
     gpu: &Gpu,
     source: Source,
     cursor: bool,
     fps: Option<u32>,
+    hdr_white: Option<f32>,
     on_frame: impl Fn(&ID3D11Texture2D, i64, (u32, u32)) + Send + 'static,
 ) -> Result<Session> {
     let item = item(source)?;
     let size = item.Size()?;
+    let tonemap = match hdr_white {
+        Some(white) => Some(std::sync::Mutex::new(
+            crate::hdr::Tonemap::new(gpu, white)
+                .map_err(|e| windows::core::Error::new(E_FAIL, format!("HDR tone mapping: {e}")))?,
+        )),
+        None => None,
+    };
+    let format = if tonemap.is_some() {
+        DirectXPixelFormat::R16G16B16A16Float
+    } else {
+        DirectXPixelFormat::B8G8R8A8UIntNormalized
+    };
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &gpu.winrt,
-        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        &gpu.winrt, format,
         // A spare buffer, so Windows can deliver the next frame while one is being copied.
-        3,
-        size,
+        3, size,
     )?;
     let session = pool.CreateCaptureSession(&item)?;
     let _ = session.SetIsBorderRequired(false);
@@ -517,7 +500,16 @@ pub fn start(
                     .cast::<IDirect3DDxgiInterfaceAccess>()?
                     .GetInterface()?
             };
-            on_frame(&tex, ts, picture);
+            match &tonemap {
+                None => on_frame(&tex, ts, picture),
+                Some(t) => {
+                    let mut t = t.lock().unwrap();
+                    match t.run(&tex) {
+                        Ok(sdr) => on_frame(sdr, ts, picture),
+                        Err(e) => crate::log(&format!("HDR tone mapping failed: {e}")),
+                    }
+                }
+            }
             Ok(())
         },
     ))?;
@@ -530,20 +522,28 @@ pub fn start(
 }
 
 /// Grabs the current image of `monitor` and writes it as PNG. WGC delivers the first frame
-/// immediately, even when nothing on screen is changing.
+/// immediately, even when nothing on screen is changing. With `tonemap`, an HDR monitor's
+/// picture is tone-mapped to SDR, as clips are.
 pub fn screenshot(
     gpu: &Arc<Gpu>,
     monitor: HMONITOR,
+    tonemap: bool,
     path: &Path,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (tx, rx) = mpsc::sync_channel::<Result<ID3D11Texture2D>>(1);
     let tx = std::sync::Mutex::new(Some(tx));
     let device = gpu.clone();
+    let white = if tonemap {
+        crate::hdr::sdr_white(monitor)
+    } else {
+        None
+    };
     let _session = start(
         gpu,
         Source::Monitor(monitor),
         false,
         None,
+        white,
         move |tex, _, _| {
             // The frame goes back to Windows' pool when this returns and may be overwritten
             // with the next one, so the picture is copied out first.
@@ -561,7 +561,7 @@ pub fn screenshot(
 }
 
 /// A CPU-readable copy of `tex`.
-fn staging_copy(gpu: &Gpu, tex: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+pub fn staging_copy(gpu: &Gpu, tex: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { tex.GetDesc(&mut desc) };
     desc.Usage = D3D11_USAGE_STAGING;
@@ -578,7 +578,7 @@ fn staging_copy(gpu: &Gpu, tex: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
     }
 }
 
-fn read_back(gpu: &Gpu, staging: &ID3D11Texture2D) -> Result<(Vec<u8>, u32, u32)> {
+pub fn read_back(gpu: &Gpu, staging: &ID3D11Texture2D) -> Result<(Vec<u8>, u32, u32)> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { staging.GetDesc(&mut desc) };
     let (w, h) = (desc.Width, desc.Height);

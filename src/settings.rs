@@ -102,6 +102,7 @@ struct Status {
     recording: bool,
     /// Games-only recording with no game open.
     waiting: bool,
+    starting: bool,
     monitor: String,
     game: String,
     gpu: String,
@@ -133,6 +134,7 @@ fn read_status() -> Option<Status> {
     Some(Status {
         recording: field("state") == "recording",
         waiting: field("state") == "waiting",
+        starting: field("state") == "starting",
         monitor: field("monitor"),
         game: field("game"),
         gpu: field("gpu"),
@@ -654,6 +656,8 @@ impl Settings {
                             )
                         } else if s.waiting {
                             tx.status_waiting.to_string()
+                        } else if s.starting {
+                            tx.status_starting.to_string()
                         } else {
                             tx.status_paused.to_string()
                         };

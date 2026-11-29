@@ -1,11 +1,11 @@
-//! The encoders. Video: H.264 from the converter's NV12 textures, through NVENC on NVIDIA,
-//! AMF on AMD, or a Media Foundation encoder (the GPU's, or Windows' software one) driven
-//! directly. Audio: AAC from the mixer's PCM through Media Foundation's AAC encoder. All of
-//! them hand back packets; the recorder stores them in the replay buffer.
+//! The encoders. Video: H.264, HEVC or AV1 from the converter's NV12 textures, through NVENC
+//! on NVIDIA, AMF on AMD, or a Media Foundation encoder (the GPU's, or Windows' software one)
+//! driven directly. Audio: AAC from the mixer's PCM through Media Foundation's AAC encoder. All
+//! of them hand back packets; the recorder stores them in the replay buffer.
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::VARIANT_BOOL;
@@ -24,6 +24,7 @@ use windows::core::{GUID, Interface};
 use crate::amf::AmfEnc;
 use crate::audio::RATE;
 use crate::capture::Gpu;
+use crate::config::Codec;
 use crate::log;
 use crate::nvenc::NvEnc;
 
@@ -61,81 +62,215 @@ pub trait AudioEncoder: Send {
     fn drain(&mut self) -> Result<Vec<Packet>>;
 }
 
-/// Who turns frames into H.264.
+/// Who turns frames into video.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backend {
     Nvenc,
     Amf,
     /// The GPU's own encoder through Media Foundation (Intel, or a vendor API that failed).
     MfHardware,
-    /// Windows' software encoder, for PCs without a hardware one.
+    /// Windows' software encoder (H.264 only), for PCs without a working hardware one.
     MfSoftware,
 }
 
-/// When a direct encoder last failed mid-recording. For a minute after that, new encoders use
-/// Media Foundation; then the direct one gets another chance, since most failures (a display
-/// mode change, a driver reset) pass.
-static DIRECT_FAILED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-const DIRECT_BACKOFF: Duration = Duration::from_secs(60);
+/// An encoder to try: who, and in which format.
+pub type Choice = (Backend, Codec);
 
-fn direct_failed(e: String) -> String {
-    *DIRECT_FAILED.lock().unwrap() = Some(Instant::now());
-    format!("{e}; using the Media Foundation encoder for the next minute")
+/// Which encoders a GPU has for each format, in `Codec::ALL` order: its vendor's own API
+/// (NVENC, AMF) and a hardware Media Foundation encoder on the same adapter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Caps {
+    pub direct: [bool; 3],
+    pub mf: [bool; 3],
 }
 
-/// The backend a new encoder on `gpu` uses.
-pub fn backend(gpu: &Gpu) -> Backend {
-    if gpu.software || !crate::capture::hardware_encoder() {
-        return Backend::MfSoftware;
+fn index(codec: Codec) -> usize {
+    Codec::ALL.iter().position(|&c| c == codec).unwrap()
+}
+
+/// What `gpu` can encode, probed once per device.
+pub fn caps(gpu: &Gpu) -> Caps {
+    *gpu.caps.get_or_init(|| {
+        if gpu.software {
+            return Caps::default();
+        }
+        let direct = match gpu.vendor {
+            NVIDIA => crate::nvenc::codecs(gpu),
+            AMD => crate::amf::codecs(gpu),
+            _ => None,
+        };
+        let caps = Caps {
+            direct: direct.unwrap_or_default(),
+            mf: Codec::ALL.map(|c| find_encoder(gpu, c, true).is_ok()),
+        };
+        log(&format!("{} encodes {caps:?} (H.264, HEVC, AV1)", gpu.name));
+        caps
+    })
+}
+
+/// The encoders to try on a GPU, best first: the wanted format on the vendor's API, then on
+/// Media Foundation, then the same for H.264, and Windows' software H.264 encoder last.
+fn candidates(software: bool, vendor: u32, caps: &Caps, wanted: Codec) -> Vec<Choice> {
+    let direct = match vendor {
+        NVIDIA => Some(Backend::Nvenc),
+        AMD => Some(Backend::Amf),
+        _ => None,
+    };
+    let mut list = Vec::new();
+    if !software {
+        let codecs = if wanted == Codec::H264 {
+            &[Codec::H264][..]
+        } else {
+            &[wanted, Codec::H264]
+        };
+        for &codec in codecs {
+            let i = index(codec);
+            if let Some(d) = direct.filter(|_| caps.direct[i]) {
+                list.push((d, codec));
+            }
+            if caps.mf[i] {
+                list.push((Backend::MfHardware, codec));
+            }
+        }
     }
-    let backing_off = DIRECT_FAILED
-        .lock()
-        .unwrap()
-        .is_some_and(|at| at.elapsed() < DIRECT_BACKOFF);
-    match gpu.vendor {
-        NVIDIA if !backing_off => Backend::Nvenc,
-        AMD if !backing_off => Backend::Amf,
-        _ => Backend::MfHardware,
+    list.push((Backend::MfSoftware, Codec::H264));
+    list
+}
+
+/// Encoders that failed, to start or while recording: (who, when last, how many times).
+/// Most failures pass (a display mode change, a driver reset), so each is tried again after a
+/// while, longer each time; on this PC NVIDIA's Media Foundation encoder never starts
+/// (E_UNEXPECTED), and retrying it every second would never record.
+struct Failures(Vec<(Choice, Instant, u32)>);
+
+/// How long an encoder that failed `strikes` times in a row is left alone: 1 to 16 minutes.
+fn backoff(strikes: u32) -> Duration {
+    Duration::from_secs(60 << strikes.saturating_sub(1).min(4))
+}
+
+impl Failures {
+    fn failed(&mut self, choice: Choice, now: Instant) {
+        match self.0.iter_mut().find(|(c, ..)| *c == choice) {
+            // An hour without failing starts the count over.
+            Some((_, at, strikes)) => {
+                *strikes = if now - *at < Duration::from_secs(3600) {
+                    *strikes + 1
+                } else {
+                    1
+                };
+                *at = now;
+            }
+            None => self.0.push((choice, now, 1)),
+        }
+    }
+
+    /// The first of `list` not waiting out a failure; the last one (software) always qualifies.
+    fn pick(&self, list: &[Choice], now: Instant) -> Choice {
+        let ready = |c: &&Choice| {
+            self.0
+                .iter()
+                .find(|(f, ..)| f == *c)
+                .is_none_or(|&(_, at, strikes)| now - at >= backoff(strikes))
+        };
+        *list.iter().find(ready).unwrap_or(list.last().unwrap())
     }
 }
 
-/// Starts a `width` x `height` H.264 encoder reading the converter's `slots`. A direct
-/// encoder that cannot start falls back to Media Foundation's hardware encoder.
+static FAILURES: Mutex<Failures> = Mutex::new(Failures(Vec::new()));
+
+/// Counts a failure of `choice` against it.
+pub fn failed(choice: Choice) {
+    FAILURES.lock().unwrap().failed(choice, Instant::now());
+}
+
+/// A new device starts with every encoder trusted again: the failures were the old device's.
+pub fn forget_failures() {
+    FAILURES.lock().unwrap().0.clear();
+}
+
+/// The encoder a new recording on `gpu` uses for the `wanted` format.
+pub fn choose(gpu: &Gpu, wanted: Codec) -> Choice {
+    static NOTED: Mutex<Option<(String, Codec)>> = Mutex::new(None);
+    let list = candidates(gpu.software, gpu.vendor, &caps(gpu), wanted);
+    if !list.iter().any(|&(_, c)| c == wanted) {
+        let mut noted = NOTED.lock().unwrap();
+        if noted.as_ref() != Some(&(gpu.name.clone(), wanted)) {
+            log(&format!(
+                "{} has no {wanted:?} encoder; recording H.264",
+                gpu.name
+            ));
+            *noted = Some((gpu.name.clone(), wanted));
+        }
+    }
+    FAILURES.lock().unwrap().pick(&list, Instant::now())
+}
+
+/// Starts a `width` x `height` encoder for `choice`, reading the converter's `slots`. A
+/// failure, now or while it records, counts against `choice` (see `Failures`).
 pub fn video(
     gpu: &Arc<Gpu>,
     slots: Vec<ID3D11Texture2D>,
-    backend: Backend,
+    choice: Choice,
     (width, height): (u32, u32),
     fps: u32,
     bitrate: u32,
-) -> Result<(Box<dyn VideoEncoder>, Backend)> {
+) -> Result<Box<dyn VideoEncoder>> {
+    let (backend, codec) = choice;
     let started: Result<Box<dyn VideoEncoder>> = match backend {
-        Backend::Nvenc => NvEnc::new(gpu, width, height, fps, bitrate).map(|enc| {
+        Backend::Nvenc => NvEnc::new(gpu, codec, width, height, fps, bitrate).map(|enc| {
             Box::new(Nvenc {
                 gpu: gpu.clone(),
-                slots: slots.clone(),
+                slots,
                 enc,
             }) as Box<dyn VideoEncoder>
         }),
-        Backend::Amf => AmfEnc::new(gpu, width, height, fps, bitrate).map(|enc| {
+        Backend::Amf => AmfEnc::new(gpu, codec, width, height, fps, bitrate).map(|enc| {
             Box::new(Amf {
                 gpu: gpu.clone(),
-                slots: slots.clone(),
+                slots,
                 enc,
             }) as Box<dyn VideoEncoder>
         }),
         Backend::MfHardware | Backend::MfSoftware => {
-            return Mft::new(gpu, slots, backend, width, height, fps, bitrate)
-                .map(|m| (Box::new(m) as Box<dyn VideoEncoder>, backend));
+            Mft::new(gpu, slots, choice, width, height, fps, bitrate)
+                .map(|m| Box::new(m) as Box<dyn VideoEncoder>)
         }
     };
     match started {
-        Ok(enc) => Ok((enc, backend)),
+        Ok(inner) => Ok(Box::new(Tracked { inner, choice })),
         Err(e) => {
-            log(&format!("{e}; using the Media Foundation encoder"));
-            Mft::new(gpu, slots, Backend::MfHardware, width, height, fps, bitrate)
-                .map(|m| (Box::new(m) as Box<dyn VideoEncoder>, Backend::MfHardware))
+            failed(choice);
+            Err(e)
         }
+    }
+}
+
+/// An encoder whose failures count against its choice.
+struct Tracked {
+    inner: Box<dyn VideoEncoder>,
+    choice: Choice,
+}
+
+impl Tracked {
+    fn track<T>(&self, r: Result<T>) -> Result<T> {
+        r.inspect_err(|_| failed(self.choice))
+    }
+}
+
+impl VideoEncoder for Tracked {
+    fn encode(&mut self, slot: usize, time: i64) -> Result<Vec<Packet>> {
+        let r = self.inner.encode(slot, time);
+        self.track(r)
+    }
+    fn collect(&mut self) -> Result<Vec<Packet>> {
+        let r = self.inner.collect();
+        self.track(r)
+    }
+    fn drain(&mut self) -> Result<Vec<Packet>> {
+        self.inner.drain()
+    }
+    fn header(&self) -> Option<Vec<u8>> {
+        self.inner.header()
     }
 }
 
@@ -153,7 +288,6 @@ impl VideoEncoder for Nvenc {
         self.enc
             .encode(&self.gpu, &self.slots[slot], time)
             .map(|p| vec![p])
-            .map_err(direct_failed)
     }
     fn collect(&mut self) -> Result<Vec<Packet>> {
         Ok(Vec::new())
@@ -176,12 +310,10 @@ unsafe impl Send for Amf {}
 
 impl VideoEncoder for Amf {
     fn encode(&mut self, slot: usize, time: i64) -> Result<Vec<Packet>> {
-        self.enc
-            .encode(&self.gpu, &self.slots[slot], time)
-            .map_err(direct_failed)
+        self.enc.encode(&self.gpu, &self.slots[slot], time)
     }
     fn collect(&mut self) -> Result<Vec<Packet>> {
-        self.enc.collect().map_err(direct_failed)
+        self.enc.collect()
     }
     fn drain(&mut self) -> Result<Vec<Packet>> {
         self.enc.drain()
@@ -216,7 +348,7 @@ fn video_type(
         t.SetUINT64(&MF_MT_FRAME_RATE, (fps as u64) << 32 | 1)?;
         t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1 << 32 | 1)?;
         // The converter's BT.709 limited range, on both sides, so encoders that write colour
-        // information into the stream write this.
+        // information into the stream write this. AMD's ignores it; the MP4's colr box says it.
         t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
         t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
         t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
@@ -322,12 +454,20 @@ fn adapter_luid(gpu: &Gpu) -> windows::core::Result<[u8; 8]> {
     }
 }
 
-/// The first H.264 encoder Media Foundation lists: a hardware one on `gpu`'s adapter, or the
+fn subtype(codec: Codec) -> GUID {
+    match codec {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Hevc => MFVideoFormat_HEVC,
+        Codec::Av1 => MFVideoFormat_AV1,
+    }
+}
+
+/// The first `codec` encoder Media Foundation lists: a hardware one on `gpu`'s adapter, or the
 /// software one.
-fn find_encoder(gpu: &Gpu, hardware: bool) -> Result<IMFActivate> {
+fn find_encoder(gpu: &Gpu, codec: Codec, hardware: bool) -> Result<IMFActivate> {
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
+        guidSubtype: subtype(codec),
     };
     let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
@@ -364,7 +504,7 @@ fn find_encoder(gpu: &Gpu, hardware: bool) -> Result<IMFActivate> {
             .into_iter()
             .flatten()
             .next()
-            .ok_or_else(|| "no H.264 encoder in Media Foundation".to_string())
+            .ok_or_else(|| format!("no {codec:?} encoder in Media Foundation"))
     }
 }
 
@@ -408,14 +548,14 @@ impl Mft {
     fn new(
         gpu: &Arc<Gpu>,
         slots: Vec<ID3D11Texture2D>,
-        backend: Backend,
+        (backend, codec): Choice,
         width: u32,
         height: u32,
         fps: u32,
         bitrate: u32,
     ) -> Result<Self> {
         let hardware = backend == Backend::MfHardware;
-        let activate = find_encoder(gpu, hardware)?;
+        let activate = find_encoder(gpu, codec, hardware)?;
         unsafe {
             let transform: IMFTransform = activate
                 .ActivateObject()
@@ -438,11 +578,19 @@ impl Mft {
             if let Ok(api) = transform.cast::<ICodecAPI>() {
                 configure(&api, fps, bitrate);
             }
-            let out = video_type(&MFVideoFormat_H264, width, height, fps).map_err(hr("type"))?;
+            let out = video_type(&subtype(codec), width, height, fps).map_err(hr("type"))?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
                 .map_err(hr("type"))?;
-            out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
-                .map_err(hr("type"))?;
+            let profile = match codec {
+                Codec::H264 => Some(eAVEncH264VProfile_High.0 as u32),
+                Codec::Hevc => Some(eAVEncH265VProfile_Main_420_8.0 as u32),
+                // AV1 encoders default to Main, the only 8-bit 4:2:0 profile.
+                Codec::Av1 => None,
+            };
+            if let Some(profile) = profile {
+                out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)
+                    .map_err(hr("type"))?;
+            }
             transform
                 .SetOutputType(0, &out, 0)
                 .map_err(hr("encoder output type"))?;
@@ -838,6 +986,92 @@ impl AudioEncoder for Aac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoders_are_tried_best_first_and_hevc_falls_back_to_h264() {
+        use Backend::*;
+        let nvidia = Caps {
+            direct: [true, true, false],
+            mf: [true, false, false],
+        };
+        assert_eq!(
+            candidates(false, NVIDIA, &nvidia, Codec::H264),
+            [
+                (Nvenc, Codec::H264),
+                (MfHardware, Codec::H264),
+                (MfSoftware, Codec::H264)
+            ]
+        );
+        assert_eq!(
+            candidates(false, NVIDIA, &nvidia, Codec::Hevc),
+            [
+                (Nvenc, Codec::Hevc),
+                (Nvenc, Codec::H264),
+                (MfHardware, Codec::H264),
+                (MfSoftware, Codec::H264)
+            ]
+        );
+        // No AV1 anywhere: H.264, as if it had been asked for.
+        assert_eq!(
+            candidates(false, NVIDIA, &nvidia, Codec::Av1),
+            candidates(false, NVIDIA, &nvidia, Codec::H264)
+        );
+        // Intel: Media Foundation only. No GPU: software only.
+        let intel = Caps {
+            direct: [false; 3],
+            mf: [true, true, true],
+        };
+        assert_eq!(
+            candidates(false, 0x8086, &intel, Codec::Av1),
+            [
+                (MfHardware, Codec::Av1),
+                (MfHardware, Codec::H264),
+                (MfSoftware, Codec::H264)
+            ]
+        );
+        assert_eq!(
+            candidates(true, NVIDIA, &nvidia, Codec::Hevc),
+            [(MfSoftware, Codec::H264)]
+        );
+    }
+
+    #[test]
+    fn a_failing_encoder_is_skipped_for_longer_each_time() {
+        use Backend::*;
+        let list = [
+            (Nvenc, Codec::H264),
+            (MfHardware, Codec::H264),
+            (MfSoftware, Codec::H264),
+        ];
+        let mut f = Failures(Vec::new());
+        let t0 = Instant::now();
+        let min = Duration::from_secs(60);
+        assert_eq!(f.pick(&list, t0), list[0]);
+        // NVENC fails: Media Foundation's hardware encoder next, which fails to start too (as
+        // NVIDIA's does on this PC): software, not a retry every second.
+        f.failed(list[0], t0);
+        assert_eq!(f.pick(&list, t0), list[1]);
+        f.failed(list[1], t0);
+        assert_eq!(f.pick(&list, t0 + Duration::from_secs(1)), list[2]);
+        // A minute later NVENC gets another chance; failing again doubles its wait.
+        assert_eq!(f.pick(&list, t0 + min), list[0]);
+        f.failed(list[0], t0 + min);
+        assert_eq!(f.pick(&list, t0 + min * 2), list[1]);
+        assert_eq!(f.pick(&list, t0 + min * 3), list[0]);
+        // The wait stops growing at 16 minutes, and the software encoder is always there.
+        let mut at = t0 + min * 3;
+        for _ in 0..10 {
+            f.failed(list[0], at);
+            f.failed(list[1], at);
+            f.failed(list[2], at);
+            at += min * 16;
+        }
+        assert_eq!(f.pick(&list, at - min), list[2]);
+        assert_eq!(f.pick(&list, at), list[0]);
+        // An hour without failures starts the count over.
+        f.failed(list[0], at + min * 61);
+        assert_eq!(f.pick(&list, at + min * 62), list[0]);
+    }
 
     /// The AAC encoder takes 20 ms pumps of PCM and hands back 1024-frame packets stamped on
     /// the input's clock, one AAC frame apart. Media Foundation is part of Windows; no GPU.

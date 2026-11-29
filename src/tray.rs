@@ -40,6 +40,8 @@ pub const WM_RESTART: u32 = WM_APP + 8;
 pub const WM_RECHECK: u32 = WM_APP + 9;
 /// An update check finished; the result waits in the app's channel.
 pub const WM_UPDATE: u32 = WM_APP + 10;
+/// The video encoder started or stopped producing: the icon and status change.
+pub const WM_STATE: u32 = WM_APP + 11;
 
 const CALLBACK: u32 = WM_APP + 100;
 
@@ -105,7 +107,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         // The main loop handles these before dispatching, so they only get here from a modal
         // loop. Clicks on the icon meanwhile are dropped, as menus do.
-        if msg == WM_HOTKEY || (WM_RELOAD..=WM_UPDATE).contains(&msg) {
+        if msg == WM_HOTKEY || (WM_RELOAD..=WM_STATE).contains(&msg) {
             DEFERRED.with_borrow_mut(|d| d.push((msg, w, l)));
             return 0;
         }

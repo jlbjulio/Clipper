@@ -17,8 +17,7 @@ const HIDDEN_STEP: i64 = TICKS / 100;
 /// The longest hidden lead-in kept at its real timing.
 const MAX_LEAD: i64 = 10 * TICKS;
 
-/// What a track's packets are, as the sample description needs it. New codecs (HEVC, AV1)
-/// add a variant and its sample entry.
+/// What a track's packets are, as the sample description needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Codec {
     H264 {
@@ -26,6 +25,17 @@ pub enum Codec {
         height: u16,
         sps: Vec<u8>,
         pps: Vec<u8>,
+    },
+    Hevc {
+        width: u16,
+        height: u16,
+        sets: HevcSets,
+    },
+    /// AV1 with its sequence header OBU.
+    Av1 {
+        width: u16,
+        height: u16,
+        sequence: Vec<u8>,
     },
     /// AAC with its AudioSpecificConfig.
     Aac {
@@ -38,16 +48,25 @@ pub enum Codec {
 impl Codec {
     fn timescale(&self) -> u32 {
         match self {
-            Codec::H264 { .. } => VIDEO_TIMESCALE,
             Codec::Aac { rate, .. } => *rate,
+            _ => VIDEO_TIMESCALE,
         }
     }
 
     fn is_video(&self) -> bool {
-        matches!(self, Codec::H264 { .. })
+        self.size().is_some()
     }
 
-    /// The sample entry box (avc1 / mp4a) for the track's stsd.
+    fn size(&self) -> Option<(u16, u16)> {
+        match self {
+            Codec::H264 { width, height, .. }
+            | Codec::Hevc { width, height, .. }
+            | Codec::Av1 { width, height, .. } => Some((*width, *height)),
+            Codec::Aac { .. } => None,
+        }
+    }
+
+    /// The sample entry box (avc1 / hvc1 / av01 / mp4a) for the track's stsd.
     fn sample_entry(&self) -> Vec<u8> {
         let mut b = Vec::new();
         match self {
@@ -56,16 +75,7 @@ impl Codec {
                 height,
                 sps,
                 pps,
-            } => put_box(&mut b, b"avc1", |b| {
-                b.extend_from_slice(&[0; 6]);
-                b.extend_from_slice(&1u16.to_be_bytes()); // data reference index
-                b.extend_from_slice(&[0; 16]);
-                b.extend_from_slice(&width.to_be_bytes());
-                b.extend_from_slice(&height.to_be_bytes());
-                u32s(b, &[0x48_0000, 0x48_0000, 0]); // 72 dpi, reserved
-                b.extend_from_slice(&1u16.to_be_bytes()); // frame count
-                b.extend_from_slice(&[0; 32]); // compressor name
-                b.extend_from_slice(&[0x00, 0x18, 0xFF, 0xFF]); // depth 24, pre-defined -1
+            } => visual(&mut b, b"avc1", (*width, *height), |b| {
                 put_box(b, b"avcC", |b| {
                     b.extend_from_slice(&[1, sps[1], sps[2], sps[3], 0xFF, 0xE1]);
                     b.extend_from_slice(&(sps.len() as u16).to_be_bytes());
@@ -78,12 +88,21 @@ impl Codec {
                         b.extend_from_slice(&[0xFD, 0xF8, 0xF8, 0]);
                     }
                 });
-                // BT.709 limited range, the same as the stream says, for players that only
-                // read the container.
-                put_box(b, b"colr", |b| {
-                    b.extend_from_slice(b"nclx");
-                    b.extend_from_slice(&[0, 1, 0, 1, 0, 1, 0]);
-                });
+            }),
+            // hvc1: parameter sets only in the sample entry, as `hevc_sample` leaves them.
+            Codec::Hevc {
+                width,
+                height,
+                sets,
+            } => visual(&mut b, b"hvc1", (*width, *height), |b| {
+                put_box(b, b"hvcC", |b| b.extend_from_slice(&hvcc(sets)));
+            }),
+            Codec::Av1 {
+                width,
+                height,
+                sequence,
+            } => visual(&mut b, b"av01", (*width, *height), |b| {
+                put_box(b, b"av1C", |b| b.extend_from_slice(&av1c(sequence)));
             }),
             Codec::Aac {
                 config,
@@ -112,6 +131,191 @@ impl Codec {
         }
         b
     }
+}
+
+/// A visual sample entry of `kind` holding the codec's configuration box from `config`.
+fn visual(
+    out: &mut Vec<u8>,
+    kind: &[u8; 4],
+    (width, height): (u16, u16),
+    config: impl FnOnce(&mut Vec<u8>),
+) {
+    put_box(out, kind, |b| {
+        b.extend_from_slice(&[0; 6]);
+        b.extend_from_slice(&1u16.to_be_bytes()); // data reference index
+        b.extend_from_slice(&[0; 16]);
+        b.extend_from_slice(&width.to_be_bytes());
+        b.extend_from_slice(&height.to_be_bytes());
+        u32s(b, &[0x48_0000, 0x48_0000, 0]); // 72 dpi, reserved
+        b.extend_from_slice(&1u16.to_be_bytes()); // frame count
+        b.extend_from_slice(&[0; 32]); // compressor name
+        b.extend_from_slice(&[0x00, 0x18, 0xFF, 0xFF]); // depth 24, pre-defined -1
+        config(b);
+        // BT.709 limited range, the same as the stream says, for players that only read the
+        // container.
+        put_box(b, b"colr", |b| {
+            b.extend_from_slice(b"nclx");
+            b.extend_from_slice(&[0, 1, 0, 1, 0, 1, 0]);
+        });
+    });
+}
+
+/// The payload of an H.264/HEVC NAL unit without its emulation prevention bytes.
+fn rbsp(nal: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(nal.len());
+    let mut zeros = 0;
+    for &b in nal {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        out.push(b);
+    }
+    out
+}
+
+/// HEVC's VPS, SPS and PPS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HevcSets {
+    pub vps: Vec<u8>,
+    pub sps: Vec<u8>,
+    pub pps: Vec<u8>,
+}
+
+/// HEVCDecoderConfigurationRecord (ISO/IEC 14496-15 8.3.3).
+fn hvcc(sets: &HevcSets) -> Vec<u8> {
+    // After the 2-byte NAL header: vps id, sub-layers and nesting in one byte, then the
+    // general profile_tier_level, whose first 12 bytes are hvcC's next 12.
+    let sps = rbsp(&sets.sps[2..]);
+    let mut b = vec![1];
+    b.extend_from_slice(&sps[1..13]);
+    b.extend_from_slice(&[
+        0xF0, 0x00, // no minimum spatial segmentation
+        0xFC, // unknown parallelism
+        0xFD, // 4:2:0
+        0xF8, 0xF8, // 8-bit luma and chroma: the input is always NV12
+        0x00, 0x00, // unknown average frame rate
+    ]);
+    let layers = (sps[0] >> 1) & 7;
+    let nested = sps[0] & 1;
+    b.push((layers + 1) << 3 | nested << 2 | 3); // 4-byte NAL lengths
+    b.push(3);
+    for (kind, nal) in [(32, &sets.vps), (33, &sets.sps), (34, &sets.pps)] {
+        b.push(0x80 | kind); // complete: no parameter set in the samples
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+        b.extend_from_slice(nal);
+    }
+    b
+}
+
+/// Reads bits most significant first; past the end it reads zeros.
+struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl Bits<'_> {
+    fn bit(&mut self) -> u32 {
+        let byte = self.data.get(self.at / 8).copied().unwrap_or(0);
+        self.at += 1;
+        (byte >> (7 - (self.at - 1) % 8)) as u32 & 1
+    }
+
+    fn bits(&mut self, n: u32) -> u32 {
+        (0..n).fold(0, |v, _| v << 1 | self.bit())
+    }
+
+    /// AV1's uvlc().
+    fn uvlc(&mut self) {
+        let mut zeros = 0;
+        while self.bit() == 0 && self.at < self.data.len() * 8 {
+            zeros += 1;
+        }
+        if zeros < 32 {
+            self.at += zeros;
+        }
+    }
+}
+
+/// One AV1 OBU at the start of `data`: its type, its total length, and where its payload starts.
+fn obu(data: &[u8]) -> Option<(u8, usize, usize)> {
+    let header = *data.first()?;
+    let kind = header >> 3 & 0xF;
+    let mut at = 1 + (header >> 2 & 1) as usize;
+    if header & 2 == 0 {
+        return (at <= data.len()).then_some((kind, data.len(), at));
+    }
+    let mut size = 0usize;
+    for i in 0..8 {
+        let b = *data.get(at)?;
+        at += 1;
+        size |= ((b & 0x7F) as usize) << (7 * i);
+        if b & 0x80 == 0 {
+            break;
+        }
+    }
+    let end = at.checked_add(size).filter(|&e| e <= data.len())?;
+    Some((kind, end, at))
+}
+
+/// AV1CodecConfigurationRecord (AV1 in ISOBMFF, 2.3) for a sequence header OBU.
+fn av1c(sequence: &[u8]) -> Vec<u8> {
+    let payload = obu(sequence).map_or(&[][..], |(_, end, at)| &sequence[at..end]);
+    let mut r = Bits {
+        data: payload,
+        at: 0,
+    };
+    let profile = r.bits(3);
+    r.bit(); // still picture
+    let (mut level, mut tier) = (0, 0);
+    if r.bit() == 1 {
+        // Reduced still picture header.
+        level = r.bits(5);
+    } else {
+        let mut model = None;
+        if r.bit() == 1 {
+            // Timing info.
+            r.bits(32);
+            r.bits(32);
+            if r.bit() == 1 {
+                r.uvlc();
+            }
+            if r.bit() == 1 {
+                let delay_bits = r.bits(5) + 1;
+                r.bits(32);
+                r.bits(10);
+                model = Some(delay_bits);
+            }
+        }
+        let display_delay = r.bit() == 1;
+        for i in 0..=r.bits(5) {
+            r.bits(12);
+            let l = r.bits(5);
+            let t = if l > 7 { r.bit() } else { 0 };
+            if let Some(delay_bits) = model
+                && r.bit() == 1
+            {
+                r.bits(2 * delay_bits + 1);
+            }
+            if display_delay && r.bit() == 1 {
+                r.bits(4);
+            }
+            if i == 0 {
+                (level, tier) = (l, t);
+            }
+        }
+    }
+    let mut b = vec![
+        0x81, // marker, version 1
+        (profile << 5 | level) as u8,
+        // Tier, then 8-bit 4:2:0 (x and y subsampled): the input is always NV12.
+        (tier << 7) as u8 | 0b0000_1100,
+        0,
+    ];
+    b.extend_from_slice(sequence);
+    b
 }
 
 /// An MPEG-4 descriptor with a one-byte length (every one here is under 128 bytes).
@@ -167,6 +371,51 @@ pub fn h264_sample(annexb: &[u8]) -> (Vec<u8>, Option<ParameterSets>) {
         }
     }
     (sample, sps.zip(pps))
+}
+
+/// `h264_sample` for HEVC: the VPS, SPS and PPS go to the sample description.
+pub fn hevc_sample(annexb: &[u8]) -> (Vec<u8>, Option<HevcSets>) {
+    let (mut sample, mut vps, mut sps, mut pps) =
+        (Vec::with_capacity(annexb.len()), None, None, None);
+    for unit in nal_units(annexb).into_iter().filter(|u| u.len() >= 2) {
+        match unit[0] >> 1 & 0x3F {
+            32 => vps = Some(unit.to_vec()),
+            // Too short to hold the profile hvcC copies: not a usable SPS.
+            33 if rbsp(&unit[2..]).len() >= 13 => sps = Some(unit.to_vec()),
+            34 => pps = Some(unit.to_vec()),
+            33 | 35 => {}
+            _ => {
+                sample.extend_from_slice(&(unit.len() as u32).to_be_bytes());
+                sample.extend_from_slice(unit);
+            }
+        }
+    }
+    let sets = match (vps, sps, pps) {
+        (Some(vps), Some(sps), Some(pps)) => Some(HevcSets { vps, sps, pps }),
+        _ => None,
+    };
+    (sample, sets)
+}
+
+/// An encoder's AV1 temporal unit (OBUs with sizes) as an MP4 sample, without its temporal
+/// delimiter, and the sequence header OBU it carried. The sequence header stays in the sample
+/// too, as the format allows on keyframes.
+pub fn av1_sample(obus: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    let (mut sample, mut sequence) = (Vec::with_capacity(obus.len()), None);
+    let mut rest = obus;
+    while let Some((kind, end, _)) = obu(rest) {
+        let unit = &rest[..end];
+        match kind {
+            1 => {
+                sequence = Some(unit.to_vec());
+                sample.extend_from_slice(unit);
+            }
+            2 => {}
+            _ => sample.extend_from_slice(unit),
+        }
+        rest = &rest[end..];
+    }
+    (sample, sequence)
 }
 
 fn put_box(out: &mut Vec<u8>, kind: &[u8; 4], body: impl FnOnce(&mut Vec<u8>)) {
@@ -365,10 +614,7 @@ fn moov(tracks: &[Out], offsets: &[Vec<u64>], wide: bool, movie_length: u32) -> 
         let mut audio_seen = false;
         for (id, t) in tracks.iter().enumerate() {
             let video = t.codec.is_video();
-            let (w, h) = match t.codec {
-                Codec::H264 { width, height, .. } => (*width as u32, *height as u32),
-                _ => (0, 0),
-            };
+            let (w, h) = t.codec.size().map_or((0, 0), |(w, h)| (w as u32, h as u32));
             // Audio tracks form one alternate group; the first plays by default.
             let enabled = video || !audio_seen;
             audio_seen |= !video;
@@ -638,6 +884,155 @@ pub mod tests {
         assert_eq!(sets, Some((vec![0x67, 100, 0, 40], vec![0x68, 0xEE])));
         let (p, sets) = h264_sample(&[0, 0, 1, 0x41, 9, 9]);
         assert_eq!((p, sets), (vec![0, 0, 0, 3, 0x41, 9, 9], None));
+    }
+
+    /// A 1080p Main profile SPS as x265 writes it, with emulation prevention bytes in the
+    /// profile fields.
+    const HEVC_SPS: [u8; 22] = [
+        0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x03, 0x00, 0x5D, 0xA0, 0x02, 0x80, 0x80,
+    ];
+
+    fn hevc_sets() -> HevcSets {
+        HevcSets {
+            vps: vec![0x40, 0x01, 0x0C, 0x01],
+            sps: HEVC_SPS.to_vec(),
+            pps: vec![0x44, 0x01, 0xC1, 0x72],
+        }
+    }
+
+    #[test]
+    fn hevc_parameter_sets_go_to_an_hvcc_record() {
+        let mut au = Vec::new();
+        for nal in [
+            &[0x46, 0x01, 0x50][..],
+            &hevc_sets().vps,
+            &HEVC_SPS,
+            &hevc_sets().pps,
+        ] {
+            au.extend_from_slice(&[0, 0, 0, 1]);
+            au.extend_from_slice(nal);
+        }
+        au.extend_from_slice(&[0, 0, 1, 0x26, 0x01, 0xAF, 0x09]); // IDR slice
+        let (sample, sets) = hevc_sample(&au);
+        assert_eq!(sample, [0, 0, 0, 4, 0x26, 0x01, 0xAF, 0x09]);
+        assert_eq!(sets, Some(hevc_sets()));
+        let c = hvcc(&hevc_sets());
+        // Version, Main profile, compatibility and constraint flags without the emulation
+        // prevention bytes, level 3.1.
+        assert_eq!(c[..13], [1, 0x01, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x5D]);
+        assert_eq!(c[13..21], [0xF0, 0, 0xFC, 0xFD, 0xF8, 0xF8, 0, 0]);
+        // One temporal layer, nested, 4-byte lengths; then VPS, SPS and PPS arrays.
+        assert_eq!(c[21..23], [0x0F, 3]);
+        assert_eq!(c[23..28], [0xA0, 0, 1, 0, 4]);
+        assert_eq!(c[32..37], [0xA1, 0, 1, 0, 22]);
+        assert_eq!(c[37..59], HEVC_SPS);
+        assert_eq!(c[59..64], [0xA2, 0, 1, 0, 4]);
+        assert_eq!(c.len(), 68);
+        // A non-keyframe has no parameter sets.
+        assert_eq!(hevc_sample(&[0, 0, 1, 0x02, 0x01, 7]).1, None);
+    }
+
+    /// An AV1 OBU of `kind` with a size field around `bits`, written as '0'/'1' characters.
+    fn obu_with(kind: u8, bits: &str) -> Vec<u8> {
+        let bits: Vec<u8> = bits
+            .bytes()
+            .filter(|b| *b != b' ')
+            .map(|b| b - b'0')
+            .collect();
+        let payload: Vec<u8> = bits
+            .chunks(8)
+            .map(|c| (0..8).fold(0, |v, i| v << 1 | c.get(i).copied().unwrap_or(0)))
+            .collect();
+        let mut o = vec![kind << 3 | 2, payload.len() as u8];
+        o.extend_from_slice(&payload);
+        o
+    }
+
+    #[test]
+    fn av1_sequence_header_goes_to_an_av1c_record() {
+        // Main profile; one operating point at level 4.0 (8), high tier.
+        let simple = obu_with(1, "000 0 0 0 0 00000 000000000000 01000 1 0000 0000");
+        let c = av1c(&simple);
+        assert_eq!(c[..4], [0x81, 0x08, 0x8C, 0]);
+        assert_eq!(c[4..], simple);
+        // With timing info (equal picture interval, uvlc 2) and a decoder model, level 5.1.
+        let timed = obu_with(
+            1,
+            &[
+                "000 0 0",
+                "1",
+                &"0".repeat(31),
+                "1",
+                &"0".repeat(31),
+                "1",
+                "1 011",   // equal picture interval, uvlc() = 2
+                "1 00100", // decoder model: 5-bit delays
+                &"0".repeat(42),
+                "0 00000",                // no display delay, one operating point
+                "000000000000 01101 0 1", // level 13, main tier, model present
+                &"1".repeat(11),          // its delays and low-delay flag
+                "0000 0000",
+            ]
+            .concat(),
+        );
+        assert_eq!(av1c(&timed)[..4], [0x81, 0x0D, 0x0C, 0]);
+        // The temporal delimiter leaves the sample; the sequence header stays and is returned.
+        let frame = obu_with(6, "1010");
+        let tu = [obu_with(2, ""), simple.clone(), frame.clone()].concat();
+        let (sample, sequence) = av1_sample(&tu);
+        assert_eq!(sample, [simple.clone(), frame.clone()].concat());
+        assert_eq!(sequence, Some(simple));
+        assert_eq!(av1_sample(&frame), (frame.clone(), None));
+    }
+
+    #[test]
+    fn hevc_and_av1_clips_carry_their_sample_entries() {
+        let t0 = 100 * TICKS;
+        let sequence = obu_with(1, "000 0 0 0 0 00000 000000000000 01000 1 0000 0000");
+        for (codec, kind, config) in [
+            (
+                Codec::Hevc {
+                    width: 2560,
+                    height: 1440,
+                    sets: hevc_sets(),
+                },
+                b"hvc1",
+                b"hvcC",
+            ),
+            (
+                Codec::Av1 {
+                    width: 2560,
+                    height: 1440,
+                    sequence: sequence.clone(),
+                },
+                b"av01",
+                b"av1C",
+            ),
+        ] {
+            let window = Window {
+                start: t0,
+                end: t0 + TICKS,
+                video: Part {
+                    codec,
+                    entries: (0..60)
+                        .map(|i| entry(0, t0 + i * FRAME, FRAME, i % 30 == 0, 10))
+                        .collect(),
+                },
+                audio: vec![],
+            };
+            let (file, _) = write(&window, std::str::from_utf8(kind).unwrap());
+            let v = &tracks(&file)[0];
+            let entry = find(&v.stsd[8..], &[kind]);
+            assert_eq!(entry.len(), 1);
+            // Width and height sit after 24 bytes of the visual sample entry.
+            assert_eq!(entry[0][24..28], [0x0A, 0x00, 0x05, 0xA0]);
+            assert_eq!(find(&entry[0][78..], &[config]).len(), 1);
+            assert_eq!(find(&entry[0][78..], &[b"colr"]).len(), 1);
+            assert_eq!(v.keys.as_deref(), Some(&[1, 31][..]));
+            let tkhd = find(&file, &[b"moov", b"trak", b"tkhd"])[0];
+            assert_eq!(be32(tkhd, 76), 2560 << 16);
+        }
     }
 
     #[test]

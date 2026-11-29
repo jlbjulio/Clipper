@@ -40,7 +40,7 @@ use crate::recorder::{Hardware, Outcome, Params, Recorder, TICKS};
 use crate::text::t;
 use crate::tray::{self, Tray, wide};
 use crate::update::{self, Found, Updates};
-use crate::{audio, capture, hotkeys, log, now_ticks, stamp, unique_path};
+use crate::{audio, capture, encoder, hotkeys, log, now_ticks, stamp, unique_path};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
@@ -150,6 +150,7 @@ fn params(c: &Config) -> Params {
         fps: c.fps,
         quality: c.quality,
         bitrate_kbps: c.bitrate_kbps,
+        codec: c.codec,
     }
 }
 
@@ -254,6 +255,8 @@ struct App {
     mode: Option<(u32, u32)>,
     /// A GPU that could not be opened; not retried until the user picks another in settings.
     failed_gpu: Option<String>,
+    /// Since when the GPU in use is gone (driver reset or update, eGPU unplugged).
+    gpu_lost: Option<Instant>,
     /// The PC is asleep: nothing records until it wakes.
     asleep: bool,
     /// Finished clips and screenshots, announced by WM_SAVED.
@@ -277,44 +280,74 @@ struct App {
 impl App {
     /// Uses the most power-efficient GPU for every monitor (or the one chosen in settings).
     fn pick_gpu(&mut self) {
-        let wanted = if self.cfg.gpu.is_empty() {
-            capture::power_saving_adapter().unwrap_or_default()
+        // A reset or removed device stays dead: everything is rebuilt on a new one, even when
+        // the card keeps its name.
+        let lost = self.gpu.removed();
+        if lost && self.gpu_lost.is_none() {
+            log(&format!(
+                "{} was reset or removed; reopening it",
+                self.gpu.name
+            ));
+            self.gpu_lost = Some(Instant::now());
+        }
+        let wanted = match &self.cfg.gpu {
+            g if g.is_empty() => capture::power_saving_adapter().unwrap_or_default(),
+            g => g.clone(),
+        };
+        let wanted = if wanted.is_empty() && lost {
+            self.gpu.name.clone()
         } else {
-            self.cfg.gpu.clone()
+            wanted
         };
         // An unknown GPU, the one in use, or one that already failed: keep what works. Retrying
         // a failed card on every monitor switch would only churn devices and encoders.
-        if wanted.is_empty() || wanted == self.gpu.name || self.failed_gpu.as_ref() == Some(&wanted)
+        if !lost
+            && (wanted.is_empty()
+                || wanted == self.gpu.name
+                || self.failed_gpu.as_ref() == Some(&wanted))
         {
             return;
         }
         match capture::Gpu::new(&wanted) {
             // Gpu::new falls back to the software renderer; never trade working hardware for it.
-            Ok(g) if g.software && !self.gpu.software => {
-                log(&format!(
-                    "cannot use {wanted}; staying on {}",
-                    self.gpu.name
-                ));
-                self.failed_gpu = Some(wanted);
+            // A card being reset is back within seconds, so the CPU takes over only after a while.
+            Ok(g)
+                if g.software
+                    && !self.gpu.software
+                    && self
+                        .gpu_lost
+                        .is_none_or(|at| at.elapsed() < Duration::from_secs(30)) =>
+            {
+                if !lost {
+                    log(&format!(
+                        "cannot use {wanted}; staying on {}",
+                        self.gpu.name
+                    ));
+                    self.failed_gpu = Some(wanted);
+                }
             }
             Ok(g) => {
                 log(&format!("using {}", g.name));
                 self.gpu = Arc::new(g);
+                self.gpu_lost = None;
                 self.rec.set_gpu(self.gpu.clone());
             }
             Err(e) => {
                 log(&format!("cannot use {wanted}: {e}"));
-                self.failed_gpu = Some(wanted);
+                if !lost {
+                    self.failed_gpu = Some(wanted);
+                }
             }
         }
     }
 
     /// The frame rate actually recorded: CPU encoding is capped at 30 fps (see the recorder).
     fn effective_fps(&self) -> u32 {
-        if self.gpu.software || !capture::hardware_encoder() {
-            self.cfg.fps.min(30)
-        } else {
+        let caps = encoder::caps(&self.gpu);
+        if caps.direct.contains(&true) || caps.mf.contains(&true) {
             self.cfg.fps
+        } else {
+            self.cfg.fps.min(30)
         }
     }
 
@@ -366,33 +399,49 @@ impl App {
     /// the recorded history stays for a clip, and silence is not recorded over it.
     fn begin(&mut self) {
         drop(self.session.take());
-        let (source, canvas) = match self.target {
+        let (source, hmon) = match self.target {
             Target::Idle => {
                 self.rec.stop();
                 self.publish();
                 return;
             }
-            Target::Monitor(m) => {
-                let hmon = HMONITOR(m as _);
-                self.mode = capture::monitor_pixels(hmon);
-                (Source::Monitor(hmon), self.mode)
-            }
-            // A game's window can change size; the video keeps its monitor's.
+            Target::Monitor(m) => (Source::Monitor(HMONITOR(m as _)), HMONITOR(m as _)),
             Target::Window(h) => (
                 Source::Window(HWND(h as _)),
-                capture::monitor_pixels(HMONITOR(unsafe {
-                    MonitorFromWindow(h as _, MONITOR_DEFAULTTONEAREST)
-                } as _)),
+                HMONITOR(unsafe { MonitorFromWindow(h as _, MONITOR_DEFAULTTONEAREST) } as _),
             ),
         };
+        // A game's window can change size; the video keeps its monitor's.
+        let canvas = capture::monitor_pixels(hmon);
+        if matches!(self.target, Target::Monitor(_)) {
+            self.mode = canvas;
+        }
         self.pick_gpu();
+        if self.gpu.removed() {
+            // Still resetting: try again in a couple of seconds.
+            self.retry = 4;
+            self.publish();
+            return;
+        }
         self.rec.run(canvas);
         let sink = self.rec.clone();
+        let hdr_white = if self.cfg.hdr_tonemap {
+            crate::hdr::sdr_white(hmon)
+        } else {
+            None
+        };
+        if let Some(white) = hdr_white {
+            log(&format!(
+                "HDR monitor: converting to SDR, white at {:.0} nits",
+                white * 80.0
+            ));
+        }
         let started = capture::start(
             &self.gpu,
             source,
             self.cfg.cursor,
             Some(self.effective_fps()),
+            hdr_white,
             move |tex, ts, size| sink.on_frame(tex, ts, size),
         );
         match started {
@@ -438,8 +487,11 @@ impl App {
 
     /// Updates the tray icon and the status line the settings window shows.
     fn publish(&mut self) {
-        let recording = !self.halted() && self.session.is_some();
-        self.mixer.set_recording(recording);
+        let capturing = !self.halted() && self.session.is_some();
+        self.mixer.set_recording(capturing);
+        // Recording only while video is actually stored: a capture whose encoder is starting,
+        // failing over or waiting for a reset GPU is not.
+        let recording = capturing && self.rec.recording();
         let device = match self.target {
             Target::Monitor(m) => capture::monitors()
                 .into_iter()
@@ -460,6 +512,8 @@ impl App {
                 "recording",
                 format!("Clipper · {} · {} s", t().recording, self.cfg.clip_secs),
             )
+        } else if !self.halted() && self.target != Target::Idle {
+            ("starting", format!("Clipper · {}", t().status_starting))
         } else {
             ("waiting", format!("Clipper · {}", t().status_waiting))
         };
@@ -500,6 +554,7 @@ impl App {
         if !self.halted()
             && (params_changed
                 || old.cursor != self.cfg.cursor
+                || old.hdr_tonemap != self.cfg.hdr_tonemap
                 || old.gpu != self.cfg.gpu
                 || target != self.target
                 || (self.session.is_none() && target != Target::Idle))
@@ -526,11 +581,12 @@ impl App {
     }
 
     fn screenshot(&mut self) {
-        let (gpu, monitor, hwnd, tx) = (
+        let (gpu, monitor, hwnd, tx, tonemap) = (
             self.gpu.clone(),
             target_monitor(&self.cfg, self.fallback),
             self.tray.hwnd as usize,
             self.saved_tx.clone(),
+            self.cfg.hdr_tonemap,
         );
         let path = unique_path(
             &self.cfg.shots_dir,
@@ -543,7 +599,7 @@ impl App {
         thread::spawn(move || {
             let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
             let _ = fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
-            let result = capture::screenshot(&gpu, HMONITOR(monitor as _), &path)
+            let result = capture::screenshot(&gpu, HMONITOR(monitor as _), tonemap, &path)
                 .map(|()| path)
                 .map_err(|e| e.to_string());
             if com {
@@ -762,9 +818,10 @@ impl App {
         let settled = want != self.target && self.candidate.1 >= 2;
         // Windows ends a session when its window closes or its monitor changes (resolution,
         // unplugging, sleep). A game switching the display mode is compared against the mode
-        // the session started in.
+        // the session started in. A reset GPU ends everything on it.
         let dead = match self.target {
             Target::Idle => false,
+            _ if self.gpu.removed() => true,
             Target::Monitor(m) => {
                 self.session.as_ref().is_none_or(|s| s.is_stale())
                     || capture::monitor_pixels(HMONITOR(m as _)) != self.mode
@@ -869,10 +926,15 @@ pub fn run() {
     {
         let (rec, mixer) = (rec.clone(), mixer.clone());
         thread::spawn(move || {
+            let mut recording = false;
             loop {
                 thread::sleep(Duration::from_millis(20));
                 if rec.pump_audio(now_ticks(), &mixer) {
                     unsafe { PostMessageW(hwnd as _, tray::WM_RESTART, 0, 0) };
+                }
+                if rec.recording() != recording {
+                    recording = !recording;
+                    unsafe { PostMessageW(hwnd as _, tray::WM_STATE, 0, 0) };
                 }
             }
         });
@@ -900,6 +962,7 @@ pub fn run() {
         overlay: Overlay::new(),
         mode: None,
         failed_gpu: None,
+        gpu_lost: None,
         asleep: false,
         saved_tx,
         saved_rx,
@@ -980,6 +1043,7 @@ pub fn run() {
                 }
             }
             tray::WM_RELOAD => app.apply(Config::load()),
+            tray::WM_STATE => app.publish(),
             tray::WM_KEYS_OFF | tray::WM_KEYS_ON => {
                 app.keys_on = msg.message == tray::WM_KEYS_ON;
                 app.register_keys();

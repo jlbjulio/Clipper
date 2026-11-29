@@ -3,7 +3,8 @@
 //! Media Foundation's NVIDIA encoder wrapper costs about 130 MB of system memory per session;
 //! talking to NVENC directly keeps its buffers in video memory. NV12 frames are copied
 //! GPU-to-GPU into a registered texture and encoded synchronously on the recorder's encoder
-//! thread; the H.264 output is Annex B with SPS/PPS repeated on every IDR.
+//! thread. H.264 and HEVC come out as Annex B with the parameter sets repeated on every IDR, AV1
+//! as OBUs with the sequence header on every keyframe.
 //!
 //! The structs below are the parts of the NVENC SDK 12.1 header (nvEncodeAPI.h) that Clipper
 //! fills in: the named fields keep the header's order, the rest is reserved space so every
@@ -19,6 +20,7 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{GUID, Interface, s, w};
 
 use crate::capture::{Gpu, nv12_texture};
+use crate::config::Codec;
 use crate::encoder::Packet;
 
 type Result<T> = std::result::Result<T, String>;
@@ -42,12 +44,27 @@ const RC_VBR: u32 = 1;
 const TUNING_LOW_LATENCY: u32 = 2;
 const VUI_VIDEO_FORMAT_UNSPECIFIED: u32 = 5;
 const VUI_BT709: u32 = 1;
-/// NV_ENC_CONFIG_H264's first bitfield word: repeatSPSPPS is bit 12.
-const REPEAT_SPS_PPS: u32 = 1 << 12;
+/// The first bitfield word of the codec configs: repeatSPSPPS (H.264 bit 12, HEVC bit 7) and
+/// repeatSeqHdr (AV1 bit 5) put the parameter sets before every IDR.
+const REPEAT_SPS_PPS_H264: u32 = 1 << 12;
+const REPEAT_SPS_PPS_HEVC: u32 = 1 << 7;
+const REPEAT_SEQ_HDR_AV1: u32 = 1 << 5;
 
 const CODEC_H264: GUID = GUID::from_u128(0x6bc82762_4e63_4ca4_aa85_1e50f321f6bf);
+const CODEC_HEVC: GUID = GUID::from_u128(0x790cdc88_4522_4d7b_9425_bda9975f7603);
+const CODEC_AV1: GUID = GUID::from_u128(0x0a352289_0aa7_4759_862d_5d15cd16d254);
 const PRESET_P4: GUID = GUID::from_u128(0x90a7b826_df06_4862_b9d2_cd6d73a08681);
-const PROFILE_HIGH: GUID = GUID::from_u128(0xe7cbc309_4f7a_4b89_af2a_d537c92be310);
+const PROFILE_H264_HIGH: GUID = GUID::from_u128(0xe7cbc309_4f7a_4b89_af2a_d537c92be310);
+const PROFILE_HEVC_MAIN: GUID = GUID::from_u128(0xb514c39a_b55b_40fa_878f_f1253b4dfdec);
+const PROFILE_AV1_MAIN: GUID = GUID::from_u128(0x5f2a39f5_f14e_4f95_9a9e_b76d568fcf97);
+
+fn codec_guid(codec: Codec) -> GUID {
+    match codec {
+        Codec::H264 => CODEC_H264,
+        Codec::Hevc => CODEC_HEVC,
+        Codec::Av1 => CODEC_AV1,
+    }
+}
 
 type Session = *mut c_void;
 type Fn1<T> = Option<unsafe extern "system" fn(Session, *mut T) -> Status>;
@@ -58,7 +75,12 @@ type FnPtr = Option<unsafe extern "system" fn(Session, *mut c_void) -> Status>;
 struct Functions {
     version: u32,
     _reserved: u32,
-    _a: [usize; 11],
+    _a0: usize,
+    get_encode_guid_count: Fn1<u32>,
+    _a1: [usize; 2],
+    get_encode_guids:
+        Option<unsafe extern "system" fn(Session, *mut GUID, u32, *mut u32) -> Status>,
+    _a2: [usize; 6],
     initialize_encoder: Fn1<InitializeParams>,
     _b: [usize; 2],
     create_bitstream_buffer: Fn1<CreateBitstream>,
@@ -131,6 +153,31 @@ struct H264Config {
     _a: [u32; 15],
     vui: Vui,
     _rest: [u32; 402],
+}
+
+/// NV_ENC_CONFIG_HEVC over the same union.
+#[repr(C)]
+struct HevcConfig {
+    _level_tier_cu: [u32; 4],
+    flags: u32,
+    idr_period: u32,
+    _a: [u32; 10],
+    vui: Vui,
+    _rest: [u32; 404],
+}
+
+/// NV_ENC_CONFIG_AV1 over the same union.
+#[repr(C)]
+struct Av1Config {
+    _level_tier_part: [u32; 4],
+    flags: u32,
+    idr_period: u32,
+    _a: [u32; 11],
+    color_primaries: u32,
+    transfer_characteristics: u32,
+    matrix_coefficients: u32,
+    color_range: u32,
+    _rest: [u32; 427],
 }
 
 /// NV_ENC_CONFIG.
@@ -327,32 +374,78 @@ pub struct NvEnc {
 // recorder's encoder thread uses it.
 unsafe impl Send for NvEnc {}
 
+/// Opens an encode session on `gpu`'s device.
+fn open(api: &Functions, gpu: &Gpu) -> Result<Session> {
+    let mut session = null_mut();
+    unsafe {
+        let mut open = zeroed::<OpenSessionParams>();
+        open.version = ver(1, false);
+        open.device_type = DEVICE_TYPE_DIRECTX;
+        open.device = gpu.device.as_raw();
+        open.api_version = API_VERSION;
+        let opened = check(
+            "open session",
+            call!(api, open_encode_session_ex)(&mut *open, &mut session),
+        );
+        if let Err(e) = opened {
+            // The API requires destroying even a session that failed to open (for
+            // example when another app holds all of GeForce's encoder sessions).
+            if !session.is_null()
+                && let Some(destroy) = api.destroy_encoder
+            {
+                destroy(session);
+            }
+            return Err(e);
+        }
+    }
+    Ok(session)
+}
+
+/// Which of H.264, HEVC and AV1 (in `Codec::ALL` order) `gpu`'s NVENC encodes, or `None`
+/// without NVENC.
+pub fn codecs(gpu: &Gpu) -> Option<[bool; 3]> {
+    let api = api()?;
+    let session = open(api, gpu)
+        .inspect_err(|e| crate::log(&format!("NVENC unavailable: {e}")))
+        .ok()?;
+    // The driver fills the list only when asked for exactly as many as it counts: a larger
+    // array comes back as zeros.
+    let found = unsafe {
+        let (mut total, mut count) = (0u32, 0u32);
+        let mut guids = Vec::new();
+        let listed = match (api.get_encode_guid_count, api.get_encode_guids) {
+            (Some(count_them), Some(list)) => {
+                count_them(session, &mut total) == SUCCESS && {
+                    guids.resize(total as usize, GUID::zeroed());
+                    list(session, guids.as_mut_ptr(), total, &mut count) == SUCCESS
+                }
+            }
+            _ => false,
+        };
+        if let Some(destroy) = api.destroy_encoder {
+            destroy(session);
+        }
+        guids.truncate(count as usize);
+        listed.then_some(guids)
+    };
+    if found.is_none() {
+        crate::log("NVENC lists no formats");
+    }
+    found.map(|found| Codec::ALL.map(|c| found.contains(&codec_guid(c))))
+}
+
 impl NvEnc {
-    pub fn new(gpu: &Gpu, width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self> {
+    pub fn new(
+        gpu: &Gpu,
+        codec: Codec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+    ) -> Result<Self> {
         let api = api().ok_or("no NVIDIA encoder driver")?;
         let input = nv12_texture(gpu, width, height)?;
-        let mut session = null_mut();
-        unsafe {
-            let mut open = zeroed::<OpenSessionParams>();
-            open.version = ver(1, false);
-            open.device_type = DEVICE_TYPE_DIRECTX;
-            open.device = gpu.device.as_raw();
-            open.api_version = API_VERSION;
-            let opened = check(
-                "open session",
-                call!(api, open_encode_session_ex)(&mut *open, &mut session),
-            );
-            if let Err(e) = opened {
-                // The API requires destroying even a session that failed to open (for
-                // example when another app holds all of GeForce's encoder sessions).
-                if !session.is_null()
-                    && let Some(destroy) = api.destroy_encoder
-                {
-                    destroy(session);
-                }
-                return Err(e);
-            }
-        }
+        let session = open(api, gpu)?;
         // From here on, Drop closes the session whatever fails next.
         let mut enc = NvEnc {
             api,
@@ -364,13 +457,14 @@ impl NvEnc {
             height,
             frame: 0,
         };
-        enc.configure(fps, bitrate)?;
+        enc.configure(codec, fps, bitrate)?;
         enc.buffers()?;
         Ok(enc)
     }
 
-    fn configure(&mut self, fps: u32, bitrate: u32) -> Result<()> {
+    fn configure(&mut self, codec: Codec, fps: u32, bitrate: u32) -> Result<()> {
         let api = self.api;
+        let guid = codec_guid(codec);
         unsafe {
             let mut preset = zeroed::<PresetConfig>();
             preset.version = ver(4, true);
@@ -379,14 +473,13 @@ impl NvEnc {
                 "preset",
                 call!(api, get_encode_preset_config_ex)(
                     self.session,
-                    CODEC_H264,
+                    guid,
                     PRESET_P4,
                     TUNING_LOW_LATENCY,
                     &mut *preset,
                 ),
             )?;
             let cfg = &mut preset.config;
-            cfg.profile_guid = PROFILE_HIGH;
             // A keyframe every second and no B-frames: precise clip cuts, no reordering delay.
             cfg.gop_length = fps;
             cfg.frame_interval_p = 1;
@@ -394,24 +487,48 @@ impl NvEnc {
             cfg.rc.average_bit_rate = bitrate;
             cfg.rc.max_bit_rate = bitrate / 3 * 4;
             cfg.rc.vbv_buffer_size = bitrate;
-            let h264 = &mut cfg.h264;
-            h264.idr_period = fps;
-            // Every clip starts on a keyframe that carries the parameter sets it needs.
-            h264.flags |= REPEAT_SPS_PPS;
-            // The input is already BT.709 limited-range NV12; say so in the stream, as every
-            // other encoder does, so players never guess BT.601.
-            let vui = &mut h264.vui;
-            vui.video_signal_type_present_flag = 1;
-            vui.video_format = VUI_VIDEO_FORMAT_UNSPECIFIED;
-            vui.video_full_range_flag = 0;
-            vui.colour_description_present_flag = 1;
-            vui.colour_primaries = VUI_BT709;
-            vui.transfer_characteristics = VUI_BT709;
-            vui.colour_matrix = VUI_BT709;
+            // Every clip starts on a keyframe that carries the parameter sets it needs. The
+            // input is already BT.709 limited-range NV12; say so in the stream, as every other
+            // encoder does, so players never guess BT.601.
+            let vui = |vui: &mut Vui| {
+                vui.video_signal_type_present_flag = 1;
+                vui.video_format = VUI_VIDEO_FORMAT_UNSPECIFIED;
+                vui.video_full_range_flag = 0;
+                vui.colour_description_present_flag = 1;
+                vui.colour_primaries = VUI_BT709;
+                vui.transfer_characteristics = VUI_BT709;
+                vui.colour_matrix = VUI_BT709;
+            };
+            match codec {
+                Codec::H264 => {
+                    cfg.profile_guid = PROFILE_H264_HIGH;
+                    let h264 = &mut cfg.h264;
+                    h264.idr_period = fps;
+                    h264.flags |= REPEAT_SPS_PPS_H264;
+                    vui(&mut h264.vui);
+                }
+                Codec::Hevc => {
+                    cfg.profile_guid = PROFILE_HEVC_MAIN;
+                    let hevc = &mut *(&mut cfg.h264 as *mut H264Config as *mut HevcConfig);
+                    hevc.idr_period = fps;
+                    hevc.flags |= REPEAT_SPS_PPS_HEVC;
+                    vui(&mut hevc.vui);
+                }
+                Codec::Av1 => {
+                    cfg.profile_guid = PROFILE_AV1_MAIN;
+                    let av1 = &mut *(&mut cfg.h264 as *mut H264Config as *mut Av1Config);
+                    av1.idr_period = fps;
+                    av1.flags |= REPEAT_SEQ_HDR_AV1;
+                    av1.color_primaries = VUI_BT709;
+                    av1.transfer_characteristics = VUI_BT709;
+                    av1.matrix_coefficients = VUI_BT709;
+                    av1.color_range = 0;
+                }
+            }
 
             let mut init = zeroed::<InitializeParams>();
             init.version = ver(6, true);
-            init.encode_guid = CODEC_H264;
+            init.encode_guid = guid;
             init.preset_guid = PRESET_P4;
             init.encode_width = self.width;
             init.encode_height = self.height;
@@ -459,7 +576,7 @@ impl NvEnc {
         }
     }
 
-    /// SPS and PPS with start codes.
+    /// The parameter sets with start codes (H.264, HEVC) or the sequence header OBU (AV1).
     pub fn sequence_header(&self) -> Result<Vec<u8>> {
         let mut buf = vec![0u8; 512];
         let mut size = 0u32;
@@ -573,6 +690,8 @@ const _: () = {
     use std::mem::{offset_of, size_of};
     assert!(size_of::<Functions>() == 2552);
     // Entry n of the function list sits at 8 + 8 * n.
+    assert!(offset_of!(Functions, get_encode_guid_count) == 8 + 8);
+    assert!(offset_of!(Functions, get_encode_guids) == 8 + 8 * 4);
     assert!(offset_of!(Functions, initialize_encoder) == 8 + 8 * 11);
     assert!(offset_of!(Functions, create_bitstream_buffer) == 8 + 8 * 14);
     assert!(offset_of!(Functions, encode_picture) == 8 + 8 * 16);
@@ -599,6 +718,15 @@ const _: () = {
     assert!(offset_of!(Config, rc.vbv_buffer_size) == 68);
     assert!(offset_of!(Config, h264) == 168);
     assert!(size_of::<H264Config>() == 1792);
+    assert!(size_of::<HevcConfig>() == 1792);
+    assert!(offset_of!(HevcConfig, flags) == 16);
+    assert!(offset_of!(HevcConfig, idr_period) == 20);
+    assert!(offset_of!(HevcConfig, vui) == 64);
+    assert!(size_of::<Av1Config>() == 1792);
+    assert!(offset_of!(Av1Config, flags) == 16);
+    assert!(offset_of!(Av1Config, idr_period) == 20);
+    assert!(offset_of!(Av1Config, color_primaries) == 68);
+    assert!(offset_of!(Av1Config, color_range) == 80);
     assert!(offset_of!(H264Config, idr_period) == 8);
     assert!(offset_of!(H264Config, vui) == 72);
     assert!(offset_of!(H264Config, vui.video_signal_type_present_flag) == 80);

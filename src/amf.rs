@@ -3,7 +3,8 @@
 //! Media Foundation's wrapper around the same encoder costs about twice the CPU (measured 22.7%
 //! of one core against 10.4% for direct NVENC while recording a game at 1080p60): every frame
 //! crosses its topology, a format converter and several work queues. AMF takes the converter's
-//! NV12 texture and hands back Annex B H.264 (SPS/PPS repeated on every IDR), as NVENC does.
+//! NV12 texture and hands back Annex B H.264 or HEVC (parameter sets repeated on every IDR) or
+//! AV1 OBUs (sequence header on every key frame), as NVENC does.
 //!
 //! The interfaces are C vtables from the AMF SDK 1.5.3 headers (amf/public/include); only the
 //! entries Clipper calls are named, the rest are padding, and every index below matches the
@@ -20,6 +21,7 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{Interface, s, w};
 
 use crate::capture::{Gpu, nv12_texture};
+use crate::config::Codec;
 use crate::encoder::Packet;
 
 type Result<T> = std::result::Result<T, String>;
@@ -48,15 +50,75 @@ const VARIANT_INT64: i32 = 2;
 const VARIANT_SIZE: i32 = 5;
 const VARIANT_RATE: i32 = 7;
 
-// Encoder enums (components/VideoEncoderVCE.h).
-const USAGE_LOW_LATENCY: i64 = 2;
-const PROFILE_HIGH: i64 = 100;
+// Encoder enums (components/VideoEncoderVCE.h, VideoEncoderHEVC.h, VideoEncoderAV1.h). Peak
+// constrained VBR is 2 in all three; an IDR / key frame comes out as output type 0.
 const RATE_CONTROL_PEAK_CONSTRAINED_VBR: i64 = 2;
-const QUALITY_PRESET_SPEED: i64 = 1;
-const OUTPUT_DATA_TYPE_IDR: i64 = 0;
+const OUTPUT_TYPE_KEY: i64 = 0;
 const COLOR_PROFILE_709: i64 = 1;
 /// AMF_COLOR_PRIMARIES_BT709 and AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709 (ColorSpace.h).
 const BT709: i64 = 1;
+/// Header insertion IDR_ALIGNED (HEVC) and KEY_FRAME_ALIGNED (AV1).
+const HEADERS_ON_KEYFRAMES: i64 = 2;
+
+/// What differs between AMF's H.264, HEVC and AV1 encoders: the component, the prefix of most
+/// property names, the names that differ beyond it, and the values of the usage, profile and
+/// speed preset enums.
+struct Props {
+    component: &'static str,
+    prefix: &'static str,
+    output_type: &'static str,
+    colour: [&'static str; 6],
+    low_latency: i64,
+    profile: i64,
+    speed: i64,
+}
+
+fn props(codec: Codec) -> Props {
+    const SHORT: [&str; 6] = [
+        "InColorProfile",
+        "OutColorProfile",
+        "InColorPrimaries",
+        "OutColorPrimaries",
+        "InColorTransferChar",
+        "OutColorTransferChar",
+    ];
+    match codec {
+        Codec::H264 => Props {
+            component: "AMFVideoEncoderVCE_AVC",
+            prefix: "",
+            output_type: "OutputDataType",
+            colour: SHORT,
+            low_latency: 2,
+            profile: 100, // High
+            speed: 1,
+        },
+        Codec::Hevc => Props {
+            component: "AMFVideoEncoderHW_HEVC",
+            prefix: "Hevc",
+            output_type: "HevcOutputDataType",
+            colour: SHORT,
+            low_latency: 2,
+            profile: 1, // Main
+            speed: 10,
+        },
+        Codec::Av1 => Props {
+            component: "AMFVideoEncoderHW_AV1",
+            prefix: "Av1",
+            output_type: "Av1OutputFrameType",
+            colour: [
+                "InputColorProfile",
+                "OutputColorProfile",
+                "InputColorPrimaries",
+                "OutputColorPrimaries",
+                "InputColorTransferChar",
+                "OutputColorTransferChar",
+            ],
+            low_latency: 1,
+            profile: 1, // Main
+            speed: 100,
+        },
+    }
+}
 
 /// AMFGuid: the same layout as a Windows GUID.
 #[repr(C)]
@@ -270,19 +332,76 @@ pub struct AmfEnc {
     eof: bool,
     width: u32,
     height: u32,
+    props: Props,
 }
 
 // AMF objects may be used from any thread; every call goes through `amf_lock`.
 unsafe impl Send for AmfEnc {}
 
+/// A context on `gpu`'s device, released by `release_context`.
+unsafe fn context(gpu: &Gpu) -> Result<(*mut Object, *mut Object)> {
+    let factory = factory().ok_or("no AMD encoder runtime")?;
+    unsafe {
+        let mut context = null_mut();
+        check(
+            "context",
+            (vt::<FactoryVtbl>(factory).create_context)(factory, &mut context),
+        )?;
+        let c = vt::<ContextVtbl>(context);
+        if let Err(e) = check(
+            "DirectX 11 setup",
+            (c.init_dx11)(context, gpu.device.as_raw(), AMF_DX11_0),
+        ) {
+            release_context(context);
+            return Err(e);
+        }
+        Ok((factory, context))
+    }
+}
+
+unsafe fn release_context(context: *mut Object) {
+    unsafe {
+        let c = vt::<ContextVtbl>(context);
+        (c.terminate)(context);
+        (c.release)(context);
+    }
+}
+
+/// Which of H.264, HEVC and AV1 (in `Codec::ALL` order) `gpu`'s AMF runtime has an encoder for,
+/// or `None` without AMF.
+pub fn codecs(gpu: &Gpu) -> Option<[bool; 3]> {
+    let _amf = amf_lock();
+    unsafe {
+        let (factory, context) = context(gpu).ok()?;
+        let f = vt::<FactoryVtbl>(factory);
+        let found = Codec::ALL.map(|codec| {
+            let id = wide(props(codec).component);
+            let mut component = null_mut();
+            let ok = (f.create_component)(factory, context, id.as_ptr(), &mut component) == AMF_OK
+                && !component.is_null();
+            if !component.is_null() {
+                (vt::<ComponentVtbl>(component).release)(component);
+            }
+            ok
+        });
+        release_context(context);
+        Some(found)
+    }
+}
+
 impl AmfEnc {
-    pub fn new(gpu: &Gpu, width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self> {
+    pub fn new(
+        gpu: &Gpu,
+        codec: Codec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+    ) -> Result<Self> {
         let _amf = amf_lock();
-        let factory = factory().ok_or("no AMD encoder runtime")?;
         unsafe {
+            let (factory, context) = context(gpu)?;
             let f = vt::<FactoryVtbl>(factory);
-            let mut context = null_mut();
-            check("context", (f.create_context)(factory, &mut context))?;
             // From here on, Drop releases whatever was created.
             let mut enc = AmfEnc {
                 context,
@@ -295,12 +414,9 @@ impl AmfEnc {
                 eof: false,
                 width,
                 height,
+                props: props(codec),
             };
             let c = vt::<ContextVtbl>(context);
-            check(
-                "DirectX 11 setup",
-                (c.init_dx11)(context, gpu.device.as_raw(), AMF_DX11_0),
-            )?;
             for _ in 0..INPUTS {
                 let texture = nv12_texture(gpu, width, height)?;
                 let mut surface = null_mut();
@@ -315,12 +431,12 @@ impl AmfEnc {
                 )?;
                 enc.inputs.push(Input { texture, surface });
             }
-            let id = wide("AMFVideoEncoderVCE_AVC");
+            let id = wide(enc.props.component);
             check(
-                "H.264 encoder",
+                enc.props.component,
                 (f.create_component)(factory, context, id.as_ptr(), &mut enc.encoder),
             )?;
-            enc.configure(fps, bitrate)?;
+            enc.configure(codec, fps, bitrate)?;
             let e = vt::<ComponentVtbl>(enc.encoder);
             check(
                 "encoder start",
@@ -338,50 +454,94 @@ impl AmfEnc {
         })
     }
 
-    fn configure(&self, fps: u32, bitrate: u32) -> Result<()> {
+    /// A property of this codec's encoder, by its name without the codec prefix.
+    fn named(&self, name: &str) -> String {
+        format!("{}{name}", self.props.prefix)
+    }
+
+    fn configure(&self, codec: Codec, fps: u32, bitrate: u32) -> Result<()> {
+        let set = |name: &str, value| self.set(&self.named(name), value);
+        let p = &self.props;
         // Usage first: it resets every other property to that usage's defaults.
-        self.set("Usage", Variant::int(USAGE_LOW_LATENCY))?;
-        self.set("Profile", Variant::int(PROFILE_HIGH))?;
-        self.set(
+        set("Usage", Variant::int(p.low_latency))?;
+        set("Profile", Variant::int(p.profile))?;
+        set(
             "FrameSize",
             Variant::pair(VARIANT_SIZE, self.width, self.height),
         )?;
-        self.set("FrameRate", Variant::pair(VARIANT_RATE, fps, 1))?;
-        self.set(
+        set("FrameRate", Variant::pair(VARIANT_RATE, fps, 1))?;
+        set(
             "RateControlMethod",
             Variant::int(RATE_CONTROL_PEAK_CONSTRAINED_VBR),
         )?;
-        self.set("TargetBitrate", Variant::int(bitrate as i64))?;
-        self.set("PeakBitrate", Variant::int(bitrate as i64 / 3 * 4))?;
+        set("TargetBitrate", Variant::int(bitrate as i64))?;
+        set("PeakBitrate", Variant::int(bitrate as i64 / 3 * 4))?;
         // A keyframe every second, no B-frames, and parameter sets on every keyframe: precise
-        // clip cuts, no reordering delay, and every clip decodes on its own.
-        self.set("IDRPeriod", Variant::int(fps as i64))?;
-        self.set("BPicturesPattern", Variant::int(0))?;
-        self.set("HeaderInsertionSpacing", Variant::int(fps as i64))?;
+        // clip cuts, no reordering delay, and every clip decodes on its own. HEVC and AV1 on
+        // AMF have no B-frames in low-latency use.
+        let second = Variant::int(fps as i64);
+        match codec {
+            Codec::H264 => {
+                set("IDRPeriod", second)?;
+                set("BPicturesPattern", Variant::int(0))?;
+                set("HeaderInsertionSpacing", second)?;
+            }
+            Codec::Hevc => {
+                set("GOPSize", second)?;
+                set("GOPSPerIDR", Variant::int(1))?;
+                set("HeaderInsertionMode", Variant::int(HEADERS_ON_KEYFRAMES))?;
+            }
+            Codec::Av1 => {
+                set("GOPSize", second)?;
+                set("HeaderInsertionMode", Variant::int(HEADERS_ON_KEYFRAMES))?;
+                // Any size, instead of padding to 64x16 (1080 would come out as 1088).
+                let _ = set("AlignmentMode", Variant::int(3));
+            }
+        }
         // Tuning that older drivers may not know; the defaults are fine there.
-        let _ = self.set("VBVBufferSize", Variant::int(bitrate as i64));
-        let _ = self.set("QualityPreset", Variant::int(QUALITY_PRESET_SPEED));
+        let _ = set("VBVBufferSize", Variant::int(bitrate as i64));
+        let _ = set("QualityPreset", Variant::int(p.speed));
         // The input is already BT.709 limited-range NV12; the same goes into the stream so
-        // every player shows the same colours.
-        let _ = self.set("InColorProfile", Variant::int(COLOR_PROFILE_709));
-        let _ = self.set("OutColorProfile", Variant::int(COLOR_PROFILE_709));
-        let _ = self.set("FullRangeColor", Variant::boolean(false));
-        let _ = self.set("OutColorPrimaries", Variant::int(BT709));
-        let _ = self.set("OutColorTransferChar", Variant::int(BT709));
+        // every player shows the same colours. The input primaries and transfer too: with
+        // only the output ones, the H.264 encoder wrote colour primaries 0 (unspecified).
+        let [
+            in_profile,
+            out_profile,
+            in_primaries,
+            out_primaries,
+            in_transfer,
+            out_transfer,
+        ] = p.colour;
+        for (name, value) in [
+            (in_profile, COLOR_PROFILE_709),
+            (out_profile, COLOR_PROFILE_709),
+            (in_primaries, BT709),
+            (out_primaries, BT709),
+            (in_transfer, BT709),
+            (out_transfer, BT709),
+        ] {
+            let _ = set(name, Variant::int(value));
+        }
+        let _ = match codec {
+            Codec::H264 => set("FullRangeColor", Variant::boolean(false)),
+            Codec::Hevc => set("NominalRange", Variant::int(0)),
+            Codec::Av1 => Ok(()),
+        };
         // QueryOutput answers at once (QueryTimeout 0, the default): letting the driver wait
         // instead held the capture thread past the next frame and lost up to a third of them
         // (measured 41-60 fps against 56-60 with encode()'s 1 ms sleeps), for the same CPU.
-        let _ = self.set("QueryTimeout", Variant::int(0));
+        let _ = set("QueryTimeout", Variant::int(0));
         Ok(())
     }
 
-    /// SPS and PPS with start codes, for the MP4 sample description.
+    /// The parameter sets with start codes (H.264, HEVC) or the sequence header OBU (AV1), for
+    /// the MP4 sample description.
     pub fn sequence_header(&self) -> Result<Vec<u8>> {
         let _amf = amf_lock();
         unsafe {
             let e = vt::<ComponentVtbl>(self.encoder);
             let mut v = Variant::int(0);
-            let name = wide("ExtraData");
+            let name = wide(&self.named("ExtraData"));
             check(
                 "sequence header",
                 (e.get_property)(self.encoder, name.as_ptr(), &mut v),
@@ -497,10 +657,10 @@ impl AmfEnc {
             }
             let d = vt::<DataVtbl>(data);
             let mut kind = Variant::int(-1);
-            let keyframe = (d.get_property)(data, w!("OutputDataType").as_ptr(), &mut kind)
-                == AMF_OK
+            let output_type = wide(self.props.output_type);
+            let keyframe = (d.get_property)(data, output_type.as_ptr(), &mut kind) == AMF_OK
                 && kind.kind == VARIANT_INT64
-                && kind.value.int == OUTPUT_DATA_TYPE_IDR;
+                && kind.value.int == OUTPUT_TYPE_KEY;
             let time = (d.get_pts)(data);
             let bytes = buffer_bytes(data);
             (d.release)(data);
@@ -559,9 +719,7 @@ impl Drop for AmfEnc {
                 (e.release)(self.encoder);
             }
             if !self.context.is_null() {
-                let c = vt::<ContextVtbl>(self.context);
-                (c.terminate)(self.context);
-                (c.release)(self.context);
+                release_context(self.context);
             }
         }
     }
@@ -626,7 +784,7 @@ mod tests {
         let src = nv12_texture(&gpu, 1920, 1080).unwrap();
         for i in 0..60 {
             let built = Instant::now();
-            let mut enc = AmfEnc::new(&gpu, 1920, 1080, 60, 16_000_000).unwrap();
+            let mut enc = AmfEnc::new(&gpu, Codec::H264, 1920, 1080, 60, 16_000_000).unwrap();
             enc.sequence_header().unwrap();
             let built = built.elapsed();
             let mut packets = Vec::new();
@@ -666,7 +824,7 @@ mod tests {
             let gpu = gpu.clone();
             std::thread::spawn(move || {
                 for _ in 0..300 {
-                    let enc = AmfEnc::new(&gpu, 1920, 1080, 60, 16_000_000).unwrap();
+                    let enc = AmfEnc::new(&gpu, Codec::H264, 1920, 1080, 60, 16_000_000).unwrap();
                     enc.sequence_header().unwrap();
                     if spare_tx.send(enc).is_err() {
                         return;

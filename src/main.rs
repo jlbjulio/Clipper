@@ -8,6 +8,7 @@ mod config;
 mod convert;
 mod encoder;
 mod games;
+mod hdr;
 mod hotkeys;
 mod mp4;
 mod nvenc;
