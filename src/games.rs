@@ -5,14 +5,22 @@
 //! GameConfigStore the Xbox Game Bar fills as games run), when its file has the name of a game
 //! Windows listed (a copy elsewhere, such as a private-server client of an official game), or
 //! once it has covered its whole monitor while in front, as full-screen games do. Launchers, chat apps and browsers are never
-//! games, even when they sit in a library, Windows lists them, or they go full screen.
+//! games, even when they sit in a library, Windows lists them, or they go full screen, and
+//! neither is a program the user marked as not a game.
+//!
+//! Window events (focus, minimize, the end of a drag, the recorded game's window closing) wake
+//! the tray at once; a slow poll catches what no event reports, such as a game starting behind
+//! another window.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::ptr::null_mut;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
 };
@@ -24,13 +32,16 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, WS_EX_TOOLWINDOW,
+    CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EnumWindows, GW_OWNER, GWL_EXSTYLE,
+    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, OBJID_WINDOW, PostMessageW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_TOOLWINDOW,
 };
 
-use crate::tray::wide;
+use crate::tray::{self, wide};
 
 /// Programs Windows sometimes lists as games, that sit in a game library, or that go full
 /// screen (video and music players, streaming apps, slides, calls), but are not games.
@@ -126,21 +137,87 @@ pub struct Game {
     pub name: String,
 }
 
-pub struct Games {
-    /// Lower-cased executable paths the user added as games in settings.
-    added: HashSet<String>,
+/// What the game libraries and Windows' list hold.
+struct Lists {
     /// Lower-cased executable paths Windows lists as games.
     known: HashSet<String>,
     /// Their distinctive file names, such as wow.exe.
     known_names: HashSet<String>,
     /// Lower-cased library folders, each ending in a backslash.
     libraries: Vec<String>,
-    loaded: Instant,
+}
+
+impl Lists {
+    fn read() -> Lists {
+        let known = known_games();
+        Lists {
+            known_names: file_names(&known),
+            known,
+            libraries: libraries(),
+        }
+    }
+}
+
+pub struct Games {
+    /// Lower-cased executable paths the user added as games in settings.
+    added: HashSet<String>,
+    /// Lower-cased executable paths the user marked as not games.
+    ignored: HashSet<String>,
+    lists: Lists,
+    /// Fresh lists from the reading thread.
+    updates: Receiver<Lists>,
     /// Per process id: its executable path (empty when unreadable) and whether it is listed
     /// as a game or installed in a library.
     exes: HashMap<u32, (String, bool)>,
     /// Processes with a hidden path seen covering their monitor while in front.
     full_screen: HashSet<u32>,
+    /// Window events for every program.
+    hooks: Vec<HWINEVENTHOOK>,
+    /// The recorded game's window and the hook that reports it closing.
+    followed: (usize, HWINEVENTHOOK),
+}
+
+/// The tray window that window events wake.
+static NOTIFY: AtomicUsize = AtomicUsize::new(0);
+/// The window `Games::follow` watches for closing.
+static FOLLOWED: AtomicUsize = AtomicUsize::new(0);
+/// A wake-up is posted and not handled yet: a burst of events needs one look, not one each.
+static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Runs on the tray thread (out-of-context hooks are called from its message loop).
+unsafe extern "system" fn on_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // Carets, menus and other parts of a window raise the same events.
+    if object != OBJID_WINDOW || child != CHILDID_SELF as i32 {
+        return;
+    }
+    if event == EVENT_OBJECT_DESTROY && hwnd as usize != FOLLOWED.load(Ordering::Relaxed) {
+        return;
+    }
+    if !QUEUED.swap(true, Ordering::Relaxed)
+        && unsafe {
+            PostMessageW(
+                NOTIFY.load(Ordering::Relaxed) as HWND,
+                tray::WM_RECHECK,
+                0,
+                0,
+            )
+        } == 0
+    {
+        QUEUED.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Called when the tray handles `WM_RECHECK`, so the next event wakes it again.
+pub fn rechecking() {
+    QUEUED.store(false, Ordering::Relaxed);
 }
 
 struct Window {
@@ -150,36 +227,100 @@ struct Window {
 }
 
 impl Games {
-    pub fn new(added: &[std::path::PathBuf]) -> Games {
-        let known = known_games();
+    /// Must run on the thread that owns `notify`: window events arrive through its messages.
+    pub fn new(
+        added: &[std::path::PathBuf],
+        ignored: &[std::path::PathBuf],
+        notify: HWND,
+    ) -> Games {
+        NOTIFY.store(notify as usize, Ordering::Relaxed);
+        // Reading the libraries touches the registry and the disks; a slow or waking drive must
+        // not stall the tray, so later reads run on their own thread.
+        let (tx, updates) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("game lists".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(RELOAD);
+                    if tx.send(Lists::read()).is_err() {
+                        break;
+                    }
+                }
+            });
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let hooks = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+        ]
+        .into_iter()
+        .map(|(first, last)| unsafe {
+            SetWinEventHook(first, last, null_mut(), Some(on_event), 0, 0, flags)
+        })
+        .filter(|h| !h.is_null())
+        .collect();
         Games {
             added: lower_paths(added),
-            known_names: file_names(&known),
-            known,
-            libraries: libraries(),
-            loaded: Instant::now(),
+            ignored: lower_paths(ignored),
+            // The first read happens here, before the tray starts answering.
+            lists: Lists::read(),
+            updates,
             exes: HashMap::new(),
             full_screen: HashSet::new(),
+            hooks,
+            followed: (0, null_mut()),
         }
     }
 
-    /// Replaces the games the user added in settings.
-    pub fn set_added(&mut self, added: &[std::path::PathBuf]) {
-        let added = lower_paths(added);
-        if added != self.added {
+    /// Replaces the programs the user added as games and those marked as not games.
+    pub fn set_lists(&mut self, added: &[std::path::PathBuf], ignored: &[std::path::PathBuf]) {
+        let (added, ignored) = (lower_paths(added), lower_paths(ignored));
+        if added != self.added || ignored != self.ignored {
             self.added = added;
+            self.ignored = ignored;
             self.exes.clear();
         }
+    }
+
+    /// Watches `hwnd`, the game window being recorded, so its closing wakes the tray at once.
+    pub fn follow(&mut self, hwnd: Option<usize>) {
+        let hwnd = hwnd.unwrap_or(0);
+        if hwnd == self.followed.0 {
+            return;
+        }
+        unsafe {
+            if !self.followed.1.is_null() {
+                UnhookWinEvent(self.followed.1);
+            }
+            let mut pid = 0;
+            if hwnd != 0 {
+                GetWindowThreadProcessId(hwnd as HWND, &mut pid);
+            }
+            // Only the game's process: every program's closing menus and tooltips would wake
+            // the tray otherwise.
+            let hook = if pid == 0 {
+                null_mut()
+            } else {
+                SetWinEventHook(
+                    EVENT_OBJECT_DESTROY,
+                    EVENT_OBJECT_DESTROY,
+                    null_mut(),
+                    Some(on_event),
+                    pid,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+            self.followed = (hwnd, hook);
+        }
+        FOLLOWED.store(hwnd, Ordering::Relaxed);
     }
 
     /// The game window to record: the focused one if it is a game, else `current` while it is
     /// still a visible game, else the biggest visible game window. Minimized games are skipped.
     pub fn find(&mut self, current: Option<usize>) -> Option<Game> {
-        if self.loaded.elapsed() >= RELOAD {
-            self.known = known_games();
-            self.known_names = file_names(&self.known);
-            self.libraries = libraries();
-            self.loaded = Instant::now();
+        if let Some(lists) = self.updates.try_iter().last() {
+            self.lists = lists;
             self.exes.clear();
         }
         let windows = top_windows();
@@ -224,41 +365,54 @@ impl Games {
     }
 
     fn exe(&mut self, pid: u32) -> &(String, bool) {
-        let (added, known, names, libraries) =
-            (&self.added, &self.known, &self.known_names, &self.libraries);
+        let (added, lists) = (&self.added, &self.lists);
         self.exes.entry(pid).or_insert_with(|| {
             let exe = exe_path(pid);
-            let lower = exe.to_lowercase();
-            let name = lower.rsplit('\\').next().unwrap_or_default();
-            let listed = !exe.is_empty()
-                && (added.contains(&lower)
-                    || known.contains(&lower)
-                    || names.contains(name)
-                    || libraries.iter().any(|l| lower.starts_with(l)));
+            let listed = listed(&exe.to_lowercase(), added, lists);
             (exe, listed)
         })
     }
 
-    /// Programs that are never games, even when Windows lists them as one. A program the user
-    /// added always counts.
-    fn excluded(&mut self, pid: u32) -> bool {
-        let exe = self.exe(pid).0.to_lowercase();
-        if self.added.contains(&exe) {
-            return false;
-        }
-        let name = Path::new(&exe)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        NOT_GAMES.contains(&name.as_str())
-    }
-
     fn is_game(&mut self, pid: u32) -> bool {
-        if self.excluded(pid) {
+        let exe = self.exe(pid).0.to_lowercase();
+        if never_game(&exe, &self.added, &self.ignored) {
             return false;
         }
         self.full_screen.contains(&pid) || self.exe(pid).1
     }
+}
+
+impl Drop for Games {
+    fn drop(&mut self) {
+        for hook in self.hooks.iter().copied().chain(Some(self.followed.1)) {
+            if !hook.is_null() {
+                unsafe { UnhookWinEvent(hook) };
+            }
+        }
+    }
+}
+
+/// True when the lower-cased executable path `exe` is a game by the lists: the user added it,
+/// Windows lists it or a game of the same distinctive name, or it sits in a game library.
+fn listed(exe: &str, added: &HashSet<String>, lists: &Lists) -> bool {
+    let name = exe.rsplit('\\').next().unwrap_or_default();
+    !exe.is_empty()
+        && (added.contains(exe)
+            || lists.known.contains(exe)
+            || lists.known_names.contains(name)
+            || lists.libraries.iter().any(|l| exe.starts_with(l)))
+}
+
+/// True when the lower-cased executable path `exe` is never a game: the user marked it so, or it
+/// is a known non-game (launchers, browsers, players) the user did not add as a game.
+fn never_game(exe: &str, added: &HashSet<String>, ignored: &HashSet<String>) -> bool {
+    if ignored.contains(exe) {
+        return true;
+    }
+    if added.contains(exe) {
+        return false;
+    }
+    NOT_GAMES.contains(&exe.rsplit('\\').next().unwrap_or_default())
 }
 
 /// Visible top-level application windows: no owner, not tool windows, minimized included.
@@ -268,6 +422,19 @@ fn top_windows() -> Vec<Window> {
             if IsWindowVisible(hwnd) == 0
                 || !GetWindow(hwnd, GW_OWNER).is_null()
                 || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0
+            {
+                return 1;
+            }
+            // Cloaked windows count as visible but show nothing: on another virtual desktop, or
+            // a suspended Store app kept alive in the background.
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&mut cloaked as *mut u32).cast(),
+                size_of::<u32>() as u32,
+            ) == 0
+                && cloaked != 0
             {
                 return 1;
             }
@@ -524,6 +691,55 @@ mod tests {
         let names = file_names(&known);
         assert!(names.contains("wow.exe"));
         assert!(!names.contains("javaw.exe") && !names.contains("discord.exe"));
+    }
+
+    fn set(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_program_marked_as_not_a_game_never_is_one() {
+        let steam_game = r"d:\steam\steamapps\common\portal\portal.exe";
+        let lists = Lists {
+            known: set(&[r"c:\games\wow\wow.exe"]),
+            known_names: set(&["wow.exe"]),
+            libraries: vec![r"d:\steam\steamapps\common\".into()],
+        };
+        let none = HashSet::new();
+        assert!(listed(steam_game, &none, &lists));
+        assert!(!never_game(steam_game, &none, &none));
+        // Marked as not a game: it wins over the library, and over the user's own added list.
+        let ignored = set(&[steam_game]);
+        assert!(never_game(steam_game, &none, &ignored));
+        assert!(never_game(steam_game, &ignored, &ignored));
+        // Other programs in the same library are still games.
+        assert!(!never_game(
+            r"d:\steam\steamapps\common\hl2\hl2.exe",
+            &none,
+            &ignored
+        ));
+    }
+
+    #[test]
+    fn known_non_games_count_only_when_the_user_added_them() {
+        let lists = Lists {
+            known: set(&[r"c:\program files\discord\discord.exe"]),
+            known_names: HashSet::new(),
+            libraries: Vec::new(),
+        };
+        let discord = r"c:\program files\discord\discord.exe";
+        let none = HashSet::new();
+        assert!(listed(discord, &none, &lists));
+        assert!(never_game(discord, &none, &none));
+        assert!(!never_game(discord, &set(&[discord]), &none));
+        // A copy of a listed game counts by its name; a hidden path never matches a list.
+        let copy = Lists {
+            known: HashSet::new(),
+            known_names: set(&["wow.exe"]),
+            libraries: Vec::new(),
+        };
+        assert!(listed(r"e:\private server\wow.exe", &none, &copy));
+        assert!(!listed("", &none, &copy));
     }
 
     #[test]
