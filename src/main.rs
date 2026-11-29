@@ -5,6 +5,7 @@ mod app;
 mod audio;
 mod capture;
 mod config;
+mod convert;
 mod encoder;
 mod games;
 mod hotkeys;
@@ -12,6 +13,7 @@ mod mp4;
 mod nvenc;
 mod overlay;
 mod recorder;
+mod ring;
 mod settings;
 mod text;
 mod tray;
@@ -54,7 +56,12 @@ pub fn log(msg: &str) {
         }
         *last = Some((msg.to_string(), std::time::Instant::now()));
     }
-    let Some(path) = LOG.get() else { return };
+    let Some(path) = LOG.get() else {
+        if cfg!(test) {
+            eprintln!("{msg}");
+        }
+        return;
+    };
     // Weeks without a restart, or errors that alternate and so dodge the repeat filter, must
     // not fill the disk: past 1 MB the log starts over, keeping the previous one.
     if fs::metadata(path).is_ok_and(|m| m.len() > 1 << 20) {

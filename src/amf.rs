@@ -2,9 +2,8 @@
 //!
 //! Media Foundation's wrapper around the same encoder costs about twice the CPU (measured 22.7%
 //! of one core against 10.4% for direct NVENC while recording a game at 1080p60): every frame
-//! crosses its topology, a format converter and several work queues. AMF takes the BGRA
-//! texture, converts it on the GPU, and hands back Annex B H.264 (SPS/PPS repeated on every
-//! IDR) that goes to the MP4 writer unchanged, as with NVENC.
+//! crosses its topology, a format converter and several work queues. AMF takes the converter's
+//! NV12 texture and hands back Annex B H.264 (SPS/PPS repeated on every IDR), as NVENC does.
 //!
 //! The interfaces are C vtables from the AMF SDK 1.5.3 headers (amf/public/include); only the
 //! entries Clipper calls are named, the rest are padding, and every index below matches the
@@ -20,8 +19,8 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{Interface, s, w};
 
-use crate::capture::{Gpu, bgra_texture, copy_picture};
-use crate::nvenc::Packet;
+use crate::capture::{Gpu, nv12_texture};
+use crate::encoder::Packet;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -42,7 +41,7 @@ const INPUTS: usize = 4;
 const STUCK: Duration = Duration::from_secs(1);
 
 const AMF_DX11_0: i32 = 110;
-const AMF_SURFACE_BGRA: i32 = 3;
+const AMF_SURFACE_NV12: i32 = 1;
 
 const VARIANT_BOOL: i32 = 1;
 const VARIANT_INT64: i32 = 2;
@@ -190,13 +189,11 @@ fn check(what: &str, result: i32) -> Result<()> {
     }
 }
 
-/// One lock for every call into the AMF runtime: the capture thread submits frames while
-/// another thread builds the next segment's encoder and the finisher drains and drops the
-/// previous one, all on the same D3D11 device. Building an encoder takes about 10 ms and
-/// dropping one 1-3 ms (measured on a Radeon 680M), under one 60 fps frame, so capture waits at
-/// most that long and the frame still goes in. Reentrant per thread: `encode` collects inside
-/// its own lock, and an encoder that fails halfway through `new` is dropped while its builder
-/// still holds it.
+/// One lock for every call into the AMF runtime: after a settings change, one encoder thread
+/// drains and drops the old encoder while another builds and feeds the new one, all on the
+/// same D3D11 device. Building an encoder takes about 10 ms and dropping one 1-3 ms (measured
+/// on a Radeon 680M). Reentrant per thread: `encode` collects inside its own lock, and an
+/// encoder that fails halfway through `new` is dropped while its builder still holds it.
 static AMF: Mutex<()> = Mutex::new(());
 thread_local!(static HOLDING: Cell<bool> = const { Cell::new(false) });
 
@@ -305,7 +302,7 @@ impl AmfEnc {
                 (c.init_dx11)(context, gpu.device.as_raw(), AMF_DX11_0),
             )?;
             for _ in 0..INPUTS {
-                let texture = bgra_texture(gpu, width, height)?;
+                let texture = nv12_texture(gpu, width, height)?;
                 let mut surface = null_mut();
                 check(
                     "wrap texture",
@@ -327,7 +324,7 @@ impl AmfEnc {
             let e = vt::<ComponentVtbl>(enc.encoder);
             check(
                 "encoder start",
-                (e.init)(enc.encoder, AMF_SURFACE_BGRA, width as i32, height as i32),
+                (e.init)(enc.encoder, AMF_SURFACE_NV12, width as i32, height as i32),
             )?;
             Ok(enc)
         }
@@ -357,16 +354,16 @@ impl AmfEnc {
         self.set("TargetBitrate", Variant::int(bitrate as i64))?;
         self.set("PeakBitrate", Variant::int(bitrate as i64 / 3 * 4))?;
         // A keyframe every second, no B-frames, and parameter sets on every keyframe: precise
-        // clip cuts, no reordering delay, and every segment decodes on its own.
+        // clip cuts, no reordering delay, and every clip decodes on its own.
         self.set("IDRPeriod", Variant::int(fps as i64))?;
         self.set("BPicturesPattern", Variant::int(0))?;
         self.set("HeaderInsertionSpacing", Variant::int(fps as i64))?;
         // Tuning that older drivers may not know; the defaults are fine there.
         let _ = self.set("VBVBufferSize", Variant::int(bitrate as i64));
         let _ = self.set("QualityPreset", Variant::int(QUALITY_PRESET_SPEED));
-        // The desktop is full-range RGB; the video is HD, so BT.709 limited range, written into
-        // the stream so every player shows the same colours.
-        let _ = self.set("InputFullRangeColor", Variant::boolean(true));
+        // The input is already BT.709 limited-range NV12; the same goes into the stream so
+        // every player shows the same colours.
+        let _ = self.set("InColorProfile", Variant::int(COLOR_PROFILE_709));
         let _ = self.set("OutColorProfile", Variant::int(COLOR_PROFILE_709));
         let _ = self.set("FullRangeColor", Variant::boolean(false));
         let _ = self.set("OutColorPrimaries", Variant::int(BT709));
@@ -400,8 +397,8 @@ impl AmfEnc {
         }
     }
 
-    /// Starts encoding `src` and returns the packets of earlier frames that are ready, without
-    /// waiting for the GPU: the capture thread never blocks on it. When the encoder still holds
+    /// Starts encoding the NV12 picture in `src` and returns the packets of earlier frames that
+    /// are ready, without waiting for the GPU. When the encoder still holds
     /// every input texture, the frame is dropped, so a GPU busy with the game records fewer
     /// frames instead of stalling. An encoder that makes no progress for a second is broken:
     /// the error makes the recorder stop using it.
@@ -424,8 +421,8 @@ impl AmfEnc {
             return Ok(packets);
         };
         let input = &self.inputs[slot];
-        copy_picture(gpu, &input.texture, 0, src, self.width, self.height);
         unsafe {
+            gpu.ctx.CopyResource(&input.texture, src);
             // Submit the copy now, so the encoder does not wait for the queue to flush.
             gpu.ctx.Flush();
             (vt::<DataVtbl>(input.surface).set_pts)(input.surface, time);
@@ -457,9 +454,9 @@ impl AmfEnc {
         Ok(packets)
     }
 
-    /// Waits for the packets of every frame still in the encoder, at the end of a segment:
-    /// Drain, then outputs until the encoder reports the end. The lock is not held while
-    /// waiting, so capture into the next segment's encoder goes on.
+    /// Waits for the packets of every frame still in the encoder, when it stops: Drain, then
+    /// outputs until the encoder reports the end. The lock is not held while waiting, so a
+    /// new encoder on another thread goes on.
     pub fn drain(&mut self) -> Result<Vec<Packet>> {
         let mut packets = Vec::new();
         if self.in_flight == 0 {
@@ -619,14 +616,14 @@ mod tests {
         other.join().unwrap();
     }
 
-    /// The recorder makes a new encoder for every 10 s segment; 60 of them (10 minutes of
-    /// recording) must keep every frame and not leave memory behind. Needs an AMD GPU:
+    /// Encoders restart on settings changes, fallbacks and GPU switches; 60 of them must keep
+    /// every frame and not leave memory behind. Needs an AMD GPU:
     /// `cargo test --release churn -- --ignored --nocapture`, watching the process's memory.
     #[test]
     #[ignore]
     fn churn() {
         let gpu = Gpu::new("AMD Radeon(TM) Graphics").unwrap();
-        let src = bgra_texture(&gpu, 1920, 1080).unwrap();
+        let src = nv12_texture(&gpu, 1920, 1080).unwrap();
         for i in 0..60 {
             let built = Instant::now();
             let mut enc = AmfEnc::new(&gpu, 1920, 1080, 60, 16_000_000).unwrap();
@@ -654,8 +651,8 @@ mod tests {
         }
     }
 
-    /// The recorder's threads at once, sped up: capture encodes at 60 fps while another thread
-    /// builds the next encoder and a third drains and drops the previous one, every 0.2 s.
+    /// Encoder restarts sped up: one thread encodes at 60 fps while another builds the next
+    /// encoder and a third drains and drops the previous one, every 0.2 s.
     /// 0.2.3 crashed inside the driver after this overlap. Needs an AMD GPU:
     /// `cargo test --release overlap -- --ignored --nocapture`.
     #[test]
@@ -685,7 +682,7 @@ mod tests {
             }
             n
         });
-        let src = bgra_texture(&gpu, 1920, 1080).unwrap();
+        let src = nv12_texture(&gpu, 1920, 1080).unwrap();
         let mut enc = spare_rx.recv().unwrap();
         let mut frame = 0i64;
         for next in spare_rx.iter() {

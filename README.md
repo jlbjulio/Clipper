@@ -11,7 +11,7 @@ It is a small replacement for the Xbox Game Bar's "record what happened": one 4 
 - **Records your games, not your desktop.** Clipper finds the games installed from Steam, Epic, Riot, GOG, Ubisoft, EA and the Xbox app, plus every game Windows itself has recognized, and records the game's own window. Switch to a browser or Discord with Alt+Tab and the clip still shows the game. With no game open, nothing is recorded and the GPU stays idle.
 - **Desktop recording when you want it.** Turn it on in settings and Clipper records the screen whenever no game is open, then goes back to the game when one starts.
 - **Missing a game?** Add its program in settings and Clipper always treats it as one: a standalone download, an itch.io game, a private server.
-- **Save the last 15 to 120 seconds** with one shortcut, whenever something worth keeping just happened. Clips go to `Videos\Captures`, the same folder Windows uses.
+- **Save the last 15 seconds to 10 minutes** with one shortcut, whenever something worth keeping just happened. Clips go to `Videos\Captures`, the same folder Windows uses.
 - **Screenshots** of whatever the monitor you are using shows, saved as PNG next to your clips.
 - **Works over full-screen games.** Clips and screenshots capture borderless and exclusive full-screen games, and a game that changes the screen resolution keeps its picture in the clip.
 - **A quiet confirmation.** A small card shows "Clip saved" in the corner for two seconds. The mouse goes straight through it and the game keeps focus.
@@ -55,7 +55,7 @@ Clip length, frame rate (30 or 60 fps), quality or a custom bitrate, shortcuts, 
 | Clips and screenshots | `Videos\Captures` (each can be changed) |
 | Settings | `%APPDATA%\Clipper\config.ini` (plain text) |
 | Log | `%APPDATA%\Clipper\clipper.log` |
-| Replay buffer | `%TEMP%\Clipper`, about 40 seconds of video in 10-second files, rewritten as it records |
+| Replay buffer | `%TEMP%\Clipper`, one file sized for your clip length, rewritten as it records |
 
 ## Resource use
 
@@ -81,10 +81,10 @@ The video encoder is a separate part of the GPU from the one games draw with. At
 
 - **Finding games:** the install folders of Steam (every library), Epic, Riot, GOG, Ubisoft, EA and the Xbox app, read again every minute, plus the list of games Windows keeps for the Game Bar. A program that fills its whole monitor while in front also counts. Launchers, browsers and chat apps never do. Nothing is injected into the game.
 - **Capture:** Windows.Graphics.Capture of the game's window (or a monitor for desktop recording) on a Direct3D 11 device, so frames stay on the GPU.
-- **Encoding:** the GPU's H.264 encoder through Media Foundation, or NVIDIA's NVENC directly on NVIDIA cards. Variable bitrate, a keyframe every second, low-latency mode. Audio is AAC.
+- **Encoding:** the GPU converts each frame to the video's colour format and size, then its H.264 encoder takes it: NVENC on NVIDIA cards, AMF on AMD cards, Media Foundation otherwise. One encoder runs for the whole session, so switching windows or changing resolution keeps one continuous recording. Variable bitrate, a keyframe every second, low-latency mode. Audio is AAC.
 - **Audio:** WASAPI loopback and microphone capture through [cpal](https://github.com/RustAudio/cpal), resampled to 48 kHz and mixed on the same clock as the video frames.
-- **Replay buffer:** short MP4 segments on disk, so memory does not grow with clip length.
-- **Saving:** a small built-in MP4 remuxer (`src/mp4.rs`) joins the segments without re-encoding. An edit list makes the clip start exactly at the requested second.
+- **Replay buffer:** one file on disk, overwritten in a loop, so memory does not grow with clip length.
+- **Saving:** a small built-in MP4 writer (`src/mp4.rs`) copies the clip out of the buffer without re-encoding. An edit list makes the clip start exactly at the requested second, and a still screen still gives a clip of full length.
 - **Settings window:** [egui](https://github.com/emilk/egui) drawn on the CPU, started as `clipper.exe --settings`, so no graphics driver is loaded for it.
 
 ## Build
@@ -99,7 +99,7 @@ cargo build --release
 ### Tests
 
 ```powershell
-cargo test --release          # config parsing and the MP4 remuxer
+cargo test --release          # config parsing, the replay buffer, the MP4 writer and the recorder
 pwsh tests/e2e.ps1            # records real clips on this PC and checks them
 ```
 

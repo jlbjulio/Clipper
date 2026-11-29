@@ -640,7 +640,10 @@ impl Settings {
         card(ui, tx.sec_recording, p, |ui| {
             let secs: Vec<(u32, String)> = CLIP_LENGTHS
                 .iter()
-                .map(|&s| (s, format!("{s} {}", tx.seconds)))
+                .map(|&s| match s {
+                    ..60 => (s, format!("{s} {}", tx.seconds)),
+                    _ => (s, format!("{} min", s / 60)),
+                })
                 .collect();
             row(ui, tx.clip_length, None, p, true, |ui| {
                 segmented(ui, &mut self.edit.clip_secs, &secs, p)

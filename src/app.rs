@@ -36,7 +36,7 @@ use crate::capture::Source;
 use crate::config::{Config, Hotkey};
 use crate::games::Games;
 use crate::overlay::Overlay;
-use crate::recorder::{Outcome, Params, Recorder, TICKS};
+use crate::recorder::{Hardware, Outcome, Params, Recorder, TICKS};
 use crate::text::t;
 use crate::tray::{self, Tray, wide};
 use crate::{audio, capture, hotkeys, log, now_ticks, stamp, unique_path};
@@ -338,10 +338,10 @@ impl App {
     }
 
     /// (Re)starts capture of the current target. With nothing to record, encoding stops too:
-    /// the recorded history stays for a clip, and no segment grows on silence.
+    /// the recorded history stays for a clip, and silence is not recorded over it.
     fn begin(&mut self) {
         drop(self.session.take());
-        let source = match self.target {
+        let (source, canvas) = match self.target {
             Target::Idle => {
                 self.rec.stop();
                 self.publish();
@@ -350,14 +350,18 @@ impl App {
             Target::Monitor(m) => {
                 let hmon = HMONITOR(m as _);
                 self.mode = capture::monitor_pixels(hmon);
-                Source::Monitor(hmon)
+                (Source::Monitor(hmon), self.mode)
             }
-            Target::Window(h) => Source::Window(HWND(h as _)),
+            // A game's window can change size; the video keeps its monitor's.
+            Target::Window(h) => (
+                Source::Window(HWND(h as _)),
+                capture::monitor_pixels(HMONITOR(unsafe {
+                    MonitorFromWindow(h as _, MONITOR_DEFAULTTONEAREST)
+                } as _)),
+            ),
         };
         self.pick_gpu();
-        // The recorder sizes its encoder from the first frame, which on a static screen may be
-        // the only one for a long time, so that frame is always encoded.
-        self.rec.run();
+        self.rec.run(canvas);
         let sink = self.rec.clone();
         let started = capture::start(
             &self.gpu,
@@ -466,7 +470,7 @@ impl App {
         self.fallback = fallback_monitor(&self.cfg);
         self.games.set_added(&self.cfg.extra_games);
         let (target, game) = self.want();
-        // New parameters start a new segment, which needs a fresh session to get its first frame.
+        // New parameters start a new encoder, which needs a fresh session to get its first frame.
         if !self.halted()
             && (params_changed
                 || old.cursor != self.cfg.cursor
@@ -493,10 +497,6 @@ impl App {
             &mut self.issued,
         );
         self.rec.save(now_ticks(), path);
-        if !self.halted() && self.target != Target::Idle {
-            // A fresh session hands the new segment the current image even if nothing moves.
-            self.begin();
-        }
     }
 
     fn screenshot(&mut self) {
@@ -556,10 +556,9 @@ impl App {
     fn quit(&mut self) {
         log("quitting");
         drop(self.session.take());
-        self.rec.stop();
         self.mixer.set_recording(false);
         // A broken driver must not keep Clipper from quitting.
-        self.rec.flush(Duration::from_secs(30));
+        self.rec.close(Duration::from_secs(30));
         let deadline = Instant::now() + Duration::from_secs(5);
         while self.pending_shots > 0 {
             match self
@@ -761,7 +760,7 @@ pub fn run() {
     }
     let segs = env::temp_dir().join("Clipper");
     let _ = fs::remove_dir_all(&segs);
-    // Not fatal: every new segment tries again, and until one can be written clips report it.
+    // Not fatal: every new encoder tries again, and until it can write, clips report it.
     if let Err(e) = fs::create_dir_all(&segs) {
         log(&format!("cannot create {}: {e}", segs.display()));
     }
@@ -789,9 +788,13 @@ pub fn run() {
     audio::spawn(mixer.clone());
     let (saved_tx, saved_rx) = mpsc::channel();
     let tx = saved_tx.clone();
-    let rec = Recorder::new(gpu.clone(), segs.clone(), params(&cfg), move |outcome| {
-        post_saved(&tx, hwnd, Saved::Clip(outcome))
-    });
+    let rec = Recorder::new(
+        Arc::new(Hardware::new(gpu.clone())),
+        segs.clone(),
+        params(&cfg),
+        Arc::new(now_ticks),
+        move |outcome| post_saved(&tx, hwnd, Saved::Clip(outcome)),
+    );
     {
         let (rec, mixer) = (rec.clone(), mixer.clone());
         thread::spawn(move || {

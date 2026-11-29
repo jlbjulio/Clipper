@@ -1,106 +1,212 @@
-use std::path::Path;
+//! The encoders. Video: H.264 from the converter's NV12 textures, through NVENC on NVIDIA,
+//! AMF on AMD, or a Media Foundation encoder (the GPU's, or Windows' software one) driven
+//! directly. Audio: AAC from the mixer's PCM through Media Foundation's AAC encoder. All of
+//! them hand back packets; the recorder stores them in the replay buffer.
 
+use std::collections::VecDeque;
+use std::mem::ManuallyDrop;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::core::{HSTRING, Interface, Result};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::Variant::{
+    VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4,
+};
+use windows::core::{GUID, Interface};
 
 use crate::amf::AmfEnc;
 use crate::audio::RATE;
 use crate::capture::Gpu;
 use crate::log;
-use crate::nvenc::{NvEnc, Packet};
+use crate::nvenc::NvEnc;
 
+type Result<T> = std::result::Result<T, String>;
+
+const TICKS: i64 = 10_000_000;
 const AUDIO_BYTES_PER_SEC: u32 = 20_000; // 160 kbps AAC
+/// AudioSpecificConfig for AAC-LC, 48 kHz, stereo.
+pub const AAC_CONFIG: [u8; 2] = [0x11, 0x90];
 const NVIDIA: u32 = 0x10DE;
 const AMD: u32 = 0x1002;
 
-/// A GPU vendor's encoder driven through its own driver API.
-enum Direct {
-    Nvenc(NvEnc),
-    Amf(AmfEnc),
+/// One encoded frame (Annex B for video, raw AAC for audio) with its time in QPC ticks.
+pub struct Packet {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    pub time: i64,
 }
 
-type Packets = std::result::Result<Vec<Packet>, String>;
-
-impl Direct {
-    /// The packets ready after queuing `src`. NVENC finishes each frame before returning; AMF
-    /// returns at once with whatever earlier frames have finished.
-    fn encode(&mut self, gpu: &Gpu, src: &ID3D11Texture2D, time: i64) -> Packets {
-        match self {
-            Direct::Nvenc(e) => e.encode(gpu, src, time).map(|p| vec![p]),
-            Direct::Amf(e) => e.encode(gpu, src, time),
-        }
-    }
-
+/// What the recorder needs from a video encoder. `slot` picks one of the converter's textures.
+pub trait VideoEncoder: Send {
+    /// Starts encoding a frame and returns whatever packets are ready.
+    fn encode(&mut self, slot: usize, time: i64) -> Result<Vec<Packet>>;
     /// Packets that finished since the last call, without waiting.
-    fn collect(&mut self) -> Packets {
-        match self {
-            Direct::Nvenc(_) => Ok(Vec::new()),
-            Direct::Amf(e) => e.collect(),
-        }
-    }
-
-    /// Every packet still in the encoder, waiting for them.
-    fn drain(&mut self) -> Packets {
-        match self {
-            Direct::Nvenc(_) => Ok(Vec::new()),
-            Direct::Amf(e) => e.drain(),
-        }
-    }
+    fn collect(&mut self) -> Result<Vec<Packet>>;
+    /// Every packet still in the encoder, waiting (bounded) for them.
+    fn drain(&mut self) -> Result<Vec<Packet>>;
+    /// SPS and PPS in Annex B, for an encoder that does not repeat them before keyframes.
+    fn header(&self) -> Option<Vec<u8>>;
 }
 
-/// When a direct encoder last failed mid-recording. For a minute after that, new segments use
-/// the Media Foundation encoder; then the direct one gets another chance, since most failures
-/// (a display mode change, a driver reset) pass.
-static DIRECT_FAILED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-const DIRECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
+pub trait AudioEncoder: Send {
+    /// Encodes 16-bit stereo PCM that starts at `time`; returns the AAC frames ready.
+    fn encode(&mut self, pcm: &[u8], time: i64) -> Result<Vec<Packet>>;
+    fn drain(&mut self) -> Result<Vec<Packet>>;
+}
 
 /// Who turns frames into H.264.
-enum Video {
-    /// The Media Foundation encoder inside the sink writer, fed from a pool of GPU textures.
-    /// Used for Intel, and for NVIDIA or AMD when their own API is unavailable.
-    Writer(IMFVideoSampleAllocatorEx),
-    /// NVENC or AMF driven directly; the sink writer only stores the packets they produce.
-    /// About half the CPU of the Media Foundation path for the same encoder.
-    Direct(Direct),
-    /// A direct encoder that failed: the rest of this segment has no new video rather than
-    /// stalling every frame (and the audio behind the same lock) on a stuck driver.
-    Retired,
-    /// No usable GPU: frames are read back to system memory for a CPU-side encoder.
-    Cpu(ID3D11Texture2D),
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Backend {
+    Nvenc,
+    Amf,
+    /// The GPU's own encoder through Media Foundation (Intel, or a vendor API that failed).
+    MfHardware,
+    /// Windows' software encoder, for PCs without a hardware one.
+    MfSoftware,
 }
 
-/// One MP4 segment: hardware H.264 video plus AAC audio. Frames are copied GPU-to-GPU and the
-/// colour conversion and encoding never touch system memory.
-pub struct Encoder {
-    writer: IMFSinkWriter,
-    encoder: Video,
-    video: u32,
-    audio: u32,
-    width: u32,
-    height: u32,
-    frame: i64,
+/// When a direct encoder last failed mid-recording. For a minute after that, new encoders use
+/// Media Foundation; then the direct one gets another chance, since most failures (a display
+/// mode change, a driver reset) pass.
+static DIRECT_FAILED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+const DIRECT_BACKOFF: Duration = Duration::from_secs(60);
+
+fn direct_failed(e: String) -> String {
+    *DIRECT_FAILED.lock().unwrap() = Some(Instant::now());
+    format!("{e}; using the Media Foundation encoder for the next minute")
 }
 
-// Media Foundation sink writers are free-threaded; callers serialize access through a mutex.
-unsafe impl Send for Encoder {}
+/// The backend a new encoder on `gpu` uses.
+pub fn backend(gpu: &Gpu) -> Backend {
+    if gpu.software || !crate::capture::hardware_encoder() {
+        return Backend::MfSoftware;
+    }
+    let backing_off = DIRECT_FAILED
+        .lock()
+        .unwrap()
+        .is_some_and(|at| at.elapsed() < DIRECT_BACKOFF);
+    match gpu.vendor {
+        NVIDIA if !backing_off => Backend::Nvenc,
+        AMD if !backing_off => Backend::Amf,
+        _ => Backend::MfHardware,
+    }
+}
 
-fn attrs(n: u32) -> Result<IMFAttributes> {
+/// Starts a `width` x `height` H.264 encoder reading the converter's `slots`. A direct
+/// encoder that cannot start falls back to Media Foundation's hardware encoder.
+pub fn video(
+    gpu: &Arc<Gpu>,
+    slots: Vec<ID3D11Texture2D>,
+    backend: Backend,
+    (width, height): (u32, u32),
+    fps: u32,
+    bitrate: u32,
+) -> Result<(Box<dyn VideoEncoder>, Backend)> {
+    let started: Result<Box<dyn VideoEncoder>> = match backend {
+        Backend::Nvenc => NvEnc::new(gpu, width, height, fps, bitrate).map(|enc| {
+            Box::new(Nvenc {
+                gpu: gpu.clone(),
+                slots: slots.clone(),
+                enc,
+            }) as Box<dyn VideoEncoder>
+        }),
+        Backend::Amf => AmfEnc::new(gpu, width, height, fps, bitrate).map(|enc| {
+            Box::new(Amf {
+                gpu: gpu.clone(),
+                slots: slots.clone(),
+                enc,
+            }) as Box<dyn VideoEncoder>
+        }),
+        Backend::MfHardware | Backend::MfSoftware => {
+            return Mft::new(gpu, slots, backend, width, height, fps, bitrate)
+                .map(|m| (Box::new(m) as Box<dyn VideoEncoder>, backend));
+        }
+    };
+    match started {
+        Ok(enc) => Ok((enc, backend)),
+        Err(e) => {
+            log(&format!("{e}; using the Media Foundation encoder"));
+            Mft::new(gpu, slots, Backend::MfHardware, width, height, fps, bitrate)
+                .map(|m| (Box::new(m) as Box<dyn VideoEncoder>, Backend::MfHardware))
+        }
+    }
+}
+
+struct Nvenc {
+    gpu: Arc<Gpu>,
+    slots: Vec<ID3D11Texture2D>,
+    enc: NvEnc,
+}
+
+// Textures and the NVENC session are used only by the encoder thread that owns this.
+unsafe impl Send for Nvenc {}
+
+impl VideoEncoder for Nvenc {
+    fn encode(&mut self, slot: usize, time: i64) -> Result<Vec<Packet>> {
+        self.enc
+            .encode(&self.gpu, &self.slots[slot], time)
+            .map(|p| vec![p])
+            .map_err(direct_failed)
+    }
+    fn collect(&mut self) -> Result<Vec<Packet>> {
+        Ok(Vec::new())
+    }
+    fn drain(&mut self) -> Result<Vec<Packet>> {
+        Ok(Vec::new())
+    }
+    fn header(&self) -> Option<Vec<u8>> {
+        self.enc.sequence_header().ok()
+    }
+}
+
+struct Amf {
+    gpu: Arc<Gpu>,
+    slots: Vec<ID3D11Texture2D>,
+    enc: AmfEnc,
+}
+
+unsafe impl Send for Amf {}
+
+impl VideoEncoder for Amf {
+    fn encode(&mut self, slot: usize, time: i64) -> Result<Vec<Packet>> {
+        self.enc
+            .encode(&self.gpu, &self.slots[slot], time)
+            .map_err(direct_failed)
+    }
+    fn collect(&mut self) -> Result<Vec<Packet>> {
+        self.enc.collect().map_err(direct_failed)
+    }
+    fn drain(&mut self) -> Result<Vec<Packet>> {
+        self.enc.drain()
+    }
+    fn header(&self) -> Option<Vec<u8>> {
+        self.enc.sequence_header().ok()
+    }
+}
+
+fn hr(what: &str) -> impl Fn(windows::core::Error) -> String + '_ {
+    move |e| format!("{what}: {e}")
+}
+
+fn attrs(n: u32) -> windows::core::Result<IMFAttributes> {
     let mut a = None;
     unsafe { MFCreateAttributes(&mut a, n)? };
     Ok(a.unwrap())
 }
 
 fn video_type(
-    subtype: &windows::core::GUID,
+    subtype: &GUID,
     width: u32,
     height: u32,
     fps: u32,
-) -> Result<IMFMediaType> {
+) -> windows::core::Result<IMFMediaType> {
     unsafe {
         let t = MFCreateMediaType()?;
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -109,11 +215,17 @@ fn video_type(
         t.SetUINT64(&MF_MT_FRAME_SIZE, (width as u64) << 32 | height as u64)?;
         t.SetUINT64(&MF_MT_FRAME_RATE, (fps as u64) << 32 | 1)?;
         t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1 << 32 | 1)?;
+        // The converter's BT.709 limited range, on both sides, so encoders that write colour
+        // information into the stream write this.
+        t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+        t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+        t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
         Ok(t)
     }
 }
 
-fn audio_type(subtype: &windows::core::GUID, bytes_per_sec: u32) -> Result<IMFMediaType> {
+fn audio_type(subtype: &GUID, bytes_per_sec: u32) -> windows::core::Result<IMFMediaType> {
     unsafe {
         let t = MFCreateMediaType()?;
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
@@ -126,29 +238,8 @@ fn audio_type(subtype: &windows::core::GUID, bytes_per_sec: u32) -> Result<IMFMe
     }
 }
 
-/// Encoder settings handed over while the sink writer configures the encoder; vendor encoders
-/// ignore rate control changed afterwards. Variable bitrate keeps static scenes tiny, and a
-/// keyframe every second keeps clip cuts precise. The speed preset and low-latency mode keep
-/// the GPU's video engine light while it records nonstop: about 15% instead of 40% at 1080p60
-/// on an AMD Radeon 680M, mostly from low latency (that encoder already defaulted to speed).
-fn encoding_params(fps: u32, bitrate: u32) -> Result<IMFAttributes> {
-    let a = attrs(6)?;
-    unsafe {
-        a.SetUINT32(
-            &CODECAPI_AVEncCommonRateControlMode,
-            eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
-        )?;
-        a.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bitrate)?;
-        a.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, bitrate / 3 * 4)?;
-        a.SetUINT32(&CODECAPI_AVEncMPVGOPSize, fps)?;
-        a.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 0)?;
-        a.SetUINT32(&CODECAPI_AVLowLatencyMode, 1)?;
-    }
-    Ok(a)
-}
-
 /// A sample backed by a copy of `bytes` in system memory.
-fn memory_sample(bytes: &[u8], time: i64, duration: i64) -> Result<IMFSample> {
+fn memory_sample(bytes: &[u8], time: i64, duration: i64) -> windows::core::Result<IMFSample> {
     unsafe {
         let buffer = MFCreateMemoryBuffer(bytes.len() as u32)?;
         let mut ptr = std::ptr::null_mut();
@@ -164,259 +255,630 @@ fn memory_sample(bytes: &[u8], time: i64, duration: i64) -> Result<IMFSample> {
     }
 }
 
-/// NVENC for NVIDIA cards or AMF for AMD ones, with the SPS/PPS the MP4 header needs. `None`
-/// means "use the Media Foundation encoder", which also covers any failure of either.
-fn direct(gpu: &Gpu, width: u32, height: u32, fps: u32, bitrate: u32) -> Option<(Direct, Vec<u8>)> {
-    if DIRECT_FAILED
-        .lock()
-        .unwrap()
-        .is_some_and(|at| at.elapsed() < DIRECT_BACKOFF)
-    {
-        return None;
-    }
-    let started = match gpu.vendor {
-        NVIDIA => NvEnc::new(gpu, width, height, fps, bitrate)
-            .and_then(|enc| enc.sequence_header().map(|h| (Direct::Nvenc(enc), h))),
-        AMD => AmfEnc::new(gpu, width, height, fps, bitrate)
-            .and_then(|enc| enc.sequence_header().map(|h| (Direct::Amf(enc), h))),
-        _ => return None,
-    };
-    match started {
-        Ok(ready) => Some(ready),
-        Err(e) => {
-            // A new encoder starts every 10 s; one line per run is enough.
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| log(&format!("{e}; using the Media Foundation encoder")));
-            None
-        }
+fn sample_bytes(sample: &IMFSample) -> windows::core::Result<Vec<u8>> {
+    unsafe {
+        let buffer = sample.ConvertToContiguousBuffer()?;
+        let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
+        buffer.Lock(&mut ptr, None, Some(&mut len))?;
+        let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+        buffer.Unlock()?;
+        Ok(bytes)
     }
 }
 
-impl Encoder {
-    pub fn new(
-        gpu: &Gpu,
-        path: &Path,
+fn variant(vt: VARENUM, value: VARIANT_0_0_0) -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: value,
+            }),
+        },
+    }
+}
+
+/// Encoder settings. Variable bitrate keeps static scenes tiny; a keyframe every second keeps
+/// clip cuts precise; no B-frames, so packets come out in display order. The speed preset and
+/// low-latency mode keep the GPU's video engine light while it records nonstop: about 15%
+/// instead of 40% at 1080p60 on an AMD Radeon 680M, mostly from low latency. Settings an
+/// encoder does not know are skipped.
+fn configure(api: &ICodecAPI, fps: u32, bitrate: u32) {
+    let u4 = |key: &GUID, v: u32| unsafe {
+        let _ = api.SetValue(key, &variant(VT_UI4, VARIANT_0_0_0 { ulVal: v }));
+    };
+    u4(
+        &CODECAPI_AVEncCommonRateControlMode,
+        eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+    );
+    u4(&CODECAPI_AVEncCommonMeanBitRate, bitrate);
+    u4(&CODECAPI_AVEncCommonMaxBitRate, bitrate / 3 * 4);
+    u4(&CODECAPI_AVEncMPVGOPSize, fps);
+    u4(&CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+    u4(&CODECAPI_AVEncCommonQualityVsSpeed, 0);
+    unsafe {
+        let on = VARIANT_0_0_0 {
+            boolVal: VARIANT_BOOL(-1),
+        };
+        let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &variant(VT_BOOL, on));
+    }
+}
+
+/// The adapter's id, to pick the hardware encoder that sits on the same GPU.
+fn adapter_luid(gpu: &Gpu) -> windows::core::Result<[u8; 8]> {
+    unsafe {
+        let luid = gpu
+            .device
+            .cast::<IDXGIDevice>()?
+            .GetAdapter()?
+            .GetDesc()?
+            .AdapterLuid;
+        let mut b = [0u8; 8];
+        b[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
+        b[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
+        Ok(b)
+    }
+}
+
+/// The first H.264 encoder Media Foundation lists: a hardware one on `gpu`'s adapter, or the
+/// software one.
+fn find_encoder(gpu: &Gpu, hardware: bool) -> Result<IMFActivate> {
+    let output = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_H264,
+    };
+    let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    unsafe {
+        let filter = attrs(1).map_err(hr("encoder search"))?;
+        let flags = if hardware {
+            filter
+                .SetBlob(
+                    &MFT_ENUM_ADAPTER_LUID,
+                    &adapter_luid(gpu).map_err(hr("adapter"))?,
+                )
+                .map_err(hr("encoder search"))?;
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER
+        } else {
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER
+        };
+        MFTEnum2(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            flags,
+            None,
+            Some(&output),
+            &filter,
+            &mut list,
+            &mut count,
+        )
+        .map_err(hr("encoder search"))?;
+        let found: Vec<Option<IMFActivate>> = (0..count as usize)
+            .map(|i| std::ptr::read(list.add(i)))
+            .collect();
+        if !list.is_null() {
+            CoTaskMemFree(Some(list as _));
+        }
+        found
+            .into_iter()
+            .flatten()
+            .next()
+            .ok_or_else(|| "no H.264 encoder in Media Foundation".to_string())
+    }
+}
+
+/// How frames reach a Media Foundation encoder.
+enum Input {
+    /// GPU textures from a pool the encoder may hold on to (hardware encoders).
+    Pool(IMFVideoSampleAllocatorEx),
+    /// Read back to system memory (the software encoder). `bgra` when the slots hold BGRA
+    /// (Windows' software renderer has no video processor) and the CPU converts.
+    Memory {
+        staging: ID3D11Texture2D,
+        bgra: bool,
+        nv12: Vec<u8>,
+    },
+}
+
+/// A Media Foundation H.264 encoder driven directly. Hardware encoders are asynchronous: they
+/// announce with events when they take input and have output; the software one answers calls.
+struct Mft {
+    gpu: Arc<Gpu>,
+    slots: Vec<ID3D11Texture2D>,
+    activate: IMFActivate,
+    transform: IMFTransform,
+    events: Option<IMFMediaEventGenerator>,
+    /// Inputs an asynchronous encoder asked for and has not been given yet.
+    wanted: u32,
+    input: Input,
+    width: u32,
+    height: u32,
+    frame: i64,
+    provides_samples: bool,
+    output_size: u32,
+    header: Option<Vec<u8>>,
+    ready: VecDeque<Packet>,
+}
+
+// Media Foundation transforms are free-threaded; only the encoder thread uses this one.
+unsafe impl Send for Mft {}
+
+impl Mft {
+    fn new(
+        gpu: &Arc<Gpu>,
+        slots: Vec<ID3D11Texture2D>,
+        backend: Backend,
         width: u32,
         height: u32,
         fps: u32,
         bitrate: u32,
     ) -> Result<Self> {
+        let hardware = backend == Backend::MfHardware;
+        let activate = find_encoder(gpu, hardware)?;
         unsafe {
-            let a = attrs(4)?;
-            if !gpu.software {
-                a.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &gpu.manager)?;
+            let transform: IMFTransform = activate
+                .ActivateObject()
+                .map_err(hr("starting the Media Foundation encoder"))?;
+            let a = transform
+                .GetAttributes()
+                .map_err(hr("encoder attributes"))?;
+            let events = if a.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
+                a.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+                    .map_err(hr("encoder unlock"))?;
+                Some(transform.cast().map_err(hr("encoder events"))?)
+            } else {
+                None
+            };
+            if hardware {
+                transform
+                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, gpu.manager.as_raw() as usize)
+                    .map_err(hr("encoder GPU"))?;
             }
-            a.SetUINT32(
-                &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-                (!gpu.software && crate::capture::hardware_encoder()) as u32,
-            )?;
-            // Audio keeps flowing while a static screen produces no frames; never block on it.
-            a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-            a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
-            let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &a)?;
-
-            let out = video_type(&MFVideoFormat_H264, width, height, fps)?;
-            out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-            out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
-            let (video, encoder) = match direct(gpu, width, height, fps, bitrate) {
-                Some((enc, header)) => {
-                    // Same type in and out: the writer stores the packets as they are.
-                    out.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &header)?;
-                    let video = writer.AddStream(&out)?;
-                    writer.SetInputMediaType(video, &out, None)?;
-                    (video, Video::Direct(enc))
-                }
-                None if gpu.software => {
-                    let video = writer.AddStream(&out)?;
-                    let input = video_type(&MFVideoFormat_ARGB32, width, height, fps)?;
-                    // Positive stride: rows top to bottom, as the readback produces them.
-                    input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width * 4)?;
-                    writer.SetInputMediaType(video, &input, &encoding_params(fps, bitrate)?)?;
-                    (video, Video::Cpu(staging(gpu, width, height)?))
-                }
-                None => {
-                    let video = writer.AddStream(&out)?;
-                    let input = video_type(&MFVideoFormat_ARGB32, width, height, fps)?;
-                    writer.SetInputMediaType(video, &input, &encoding_params(fps, bitrate)?)?;
-                    let mut pool: Option<IMFVideoSampleAllocatorEx> = None;
-                    MFCreateVideoSampleAllocatorEx(
-                        &IMFVideoSampleAllocatorEx::IID,
-                        &mut pool as *mut _ as _,
-                    )?;
-                    let pool = pool.unwrap();
-                    pool.SetDirectXManager(&gpu.manager)?;
-                    let pa = attrs(1)?;
-                    pa.SetUINT32(
-                        &MF_SA_D3D11_BINDFLAGS,
-                        (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                    )?;
-                    pool.InitializeSampleAllocatorEx(2, 6, &pa, &input)?;
-                    (video, Video::Writer(pool))
+            if let Ok(api) = transform.cast::<ICodecAPI>() {
+                configure(&api, fps, bitrate);
+            }
+            let out = video_type(&MFVideoFormat_H264, width, height, fps).map_err(hr("type"))?;
+            out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
+                .map_err(hr("type"))?;
+            out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
+                .map_err(hr("type"))?;
+            transform
+                .SetOutputType(0, &out, 0)
+                .map_err(hr("encoder output type"))?;
+            let nv12 = video_type(&MFVideoFormat_NV12, width, height, fps).map_err(hr("type"))?;
+            if !hardware {
+                nv12.SetUINT32(&MF_MT_DEFAULT_STRIDE, width)
+                    .map_err(hr("type"))?;
+            }
+            transform
+                .SetInputType(0, &nv12, 0)
+                .map_err(hr("encoder input type"))?;
+            let input = if hardware {
+                let mut pool: Option<IMFVideoSampleAllocatorEx> = None;
+                MFCreateVideoSampleAllocatorEx(
+                    &IMFVideoSampleAllocatorEx::IID,
+                    &mut pool as *mut _ as _,
+                )
+                .map_err(hr("sample pool"))?;
+                let pool = pool.unwrap();
+                pool.SetDirectXManager(&gpu.manager)
+                    .map_err(hr("sample pool"))?;
+                let pa = attrs(1).map_err(hr("sample pool"))?;
+                pa.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)
+                    .map_err(hr("sample pool"))?;
+                pool.InitializeSampleAllocatorEx(2, 6, &pa, &nv12)
+                    .map_err(hr("sample pool"))?;
+                Input::Pool(pool)
+            } else {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                slots[0].GetDesc(&mut desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.BindFlags = 0;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                let mut staging = None;
+                gpu.device
+                    .CreateTexture2D(&desc, None, Some(&mut staging))
+                    .map_err(hr("readback texture"))?;
+                Input::Memory {
+                    staging: staging.unwrap(),
+                    bgra: gpu.software,
+                    nv12: Vec::new(),
                 }
             };
-
-            let audio = writer.AddStream(&audio_type(&MFAudioFormat_AAC, AUDIO_BYTES_PER_SEC)?)?;
-            let pcm = audio_type(&MFAudioFormat_PCM, RATE * 4)?;
-            pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-            writer.SetInputMediaType(audio, &pcm, None)?;
-            writer.BeginWriting()?;
-
-            Ok(Self {
-                writer,
-                encoder,
-                video,
-                audio,
+            let header = transform
+                .GetOutputCurrentType(0)
+                .and_then(|t| sequence_header(&t))
+                .ok();
+            transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+                .map_err(hr("encoder start"))?;
+            transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                .map_err(hr("encoder start"))?;
+            let mut m = Self {
+                gpu: gpu.clone(),
+                slots,
+                activate,
+                transform,
+                events,
+                wanted: 0,
+                input,
                 width,
                 height,
-                frame: 10_000_000 / fps as i64,
+                frame: TICKS / fps as i64,
+                provides_samples: false,
+                output_size: 0,
+                header,
+                ready: VecDeque::new(),
+            };
+            m.output_info().map_err(hr("encoder output"))?;
+            Ok(m)
+        }
+    }
+
+    fn output_info(&mut self) -> windows::core::Result<()> {
+        let info = unsafe { self.transform.GetOutputStreamInfo(0)? };
+        let provides =
+            (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+        self.provides_samples = info.dwFlags & provides != 0;
+        self.output_size = info.cbSize.max(self.width * self.height * 3 / 2);
+        Ok(())
+    }
+
+    /// The frame in slot `slot` as a sample the encoder can take, or `None` when the pool is
+    /// empty (the encoder holds every texture): the frame is dropped.
+    fn sample(&mut self, slot: usize, time: i64) -> windows::core::Result<Option<IMFSample>> {
+        let src = &self.slots[slot];
+        let ctx = &self.gpu.ctx;
+        unsafe {
+            let sample = match &mut self.input {
+                Input::Pool(pool) => {
+                    let sample = match pool.AllocateSample() {
+                        Ok(s) => s,
+                        Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => return Ok(None),
+                        Err(e) => return Err(e),
+                    };
+                    let buffer = sample.GetBufferByIndex(0)?;
+                    let dxgi: IMFDXGIBuffer = buffer.cast()?;
+                    let mut dst: Option<ID3D11Texture2D> = None;
+                    dxgi.GetResource(&ID3D11Texture2D::IID, &mut dst as *mut _ as _)?;
+                    let index = dxgi.GetSubresourceIndex()?;
+                    ctx.CopySubresourceRegion(dst.as_ref().unwrap(), index, 0, 0, 0, src, 0, None);
+                    buffer.SetCurrentLength(buffer.GetMaxLength()?)?;
+                    sample
+                }
+                Input::Memory {
+                    staging,
+                    bgra,
+                    nv12,
+                } => {
+                    ctx.CopyResource(&*staging, src);
+                    let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                    ctx.Map(&*staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+                    let (w, h, pitch) = (
+                        self.width as usize,
+                        self.height as usize,
+                        map.RowPitch as usize,
+                    );
+                    let base = map.pData as *const u8;
+                    if *bgra {
+                        let rows = std::slice::from_raw_parts(base, pitch * h);
+                        crate::convert::bgra_to_nv12(rows, pitch, w, h, nv12);
+                    } else {
+                        // NV12 maps as the luma rows followed by the interleaved chroma rows,
+                        // each `pitch` apart.
+                        nv12.resize(w * h * 3 / 2, 0);
+                        for y in 0..h * 3 / 2 {
+                            let row = std::slice::from_raw_parts(base.add(y * pitch), w);
+                            nv12[y * w..][..w].copy_from_slice(row);
+                        }
+                    }
+                    ctx.Unmap(&*staging, 0);
+                    memory_sample(nv12, 0, 0)?
+                }
+            };
+            sample.SetSampleTime(time)?;
+            sample.SetSampleDuration(self.frame)?;
+            Ok(Some(sample))
+        }
+    }
+
+    /// Handles the events an asynchronous encoder queued: counts input requests and takes
+    /// output. Returns true once a drain completed.
+    fn pump(&mut self) -> windows::core::Result<bool> {
+        let Some(events) = self.events.clone() else {
+            while let Some(p) = self.output()? {
+                self.ready.push_back(p);
+            }
+            return Ok(false);
+        };
+        let mut drained = false;
+        loop {
+            let event = match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                Ok(e) => e,
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(drained),
+                Err(e) => return Err(e),
+            };
+            let kind = MF_EVENT_TYPE(unsafe { event.GetType()? } as i32);
+            if kind == METransformNeedInput {
+                self.wanted += 1;
+            } else if kind == METransformHaveOutput {
+                if let Some(p) = self.output()? {
+                    self.ready.push_back(p);
+                }
+            } else if kind == METransformDrainComplete {
+                drained = true;
+            }
+        }
+    }
+
+    /// One packet from the encoder, or `None` when it needs more input.
+    fn output(&mut self) -> windows::core::Result<Option<Packet>> {
+        loop {
+            let given = if self.provides_samples {
+                None
+            } else {
+                let buffer = unsafe { MFCreateMemoryBuffer(self.output_size)? };
+                let sample = unsafe { MFCreateSample()? };
+                unsafe { sample.AddBuffer(&buffer)? };
+                Some(sample)
+            };
+            let mut out = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: ManuallyDrop::new(given),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            }];
+            let mut status = 0;
+            let result = unsafe { self.transform.ProcessOutput(0, &mut out, &mut status) };
+            let [out] = out;
+            let sample = ManuallyDrop::into_inner(out.pSample);
+            drop(ManuallyDrop::into_inner(out.pEvents));
+            match result {
+                Ok(()) => {}
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    unsafe {
+                        let t = self.transform.GetOutputAvailableType(0, 0)?;
+                        self.transform.SetOutputType(0, &t, 0)?;
+                        if let Ok(h) = sequence_header(&t) {
+                            self.header = Some(h);
+                        }
+                    }
+                    self.output_info()?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            let Some(sample) = sample else {
+                return Ok(None);
+            };
+            unsafe {
+                return Ok(Some(Packet {
+                    data: sample_bytes(&sample)?,
+                    keyframe: sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0,
+                    time: sample.GetSampleTime()?,
+                }));
+            }
+        }
+    }
+
+    fn take(&mut self) -> Vec<Packet> {
+        self.ready.drain(..).collect()
+    }
+}
+
+fn sequence_header(t: &IMFMediaType) -> windows::core::Result<Vec<u8>> {
+    unsafe {
+        let size = t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER)?;
+        let mut blob = vec![0u8; size as usize];
+        t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, None)?;
+        Ok(blob)
+    }
+}
+
+impl VideoEncoder for Mft {
+    fn encode(&mut self, slot: usize, time: i64) -> Result<Vec<Packet>> {
+        let r = (|| -> windows::core::Result<()> {
+            self.pump()?;
+            if self.events.is_some() {
+                if self.wanted == 0 {
+                    // Still busy with earlier frames: this one is dropped.
+                    return Ok(());
+                }
+                let Some(sample) = self.sample(slot, time)? else {
+                    return Ok(());
+                };
+                self.wanted -= 1;
+                unsafe { self.transform.ProcessInput(0, &sample, 0)? };
+            } else if let Some(sample) = self.sample(slot, time)? {
+                match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
+                    Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                        self.pump()?;
+                        unsafe { self.transform.ProcessInput(0, &sample, 0)? };
+                    }
+                    r => r?,
+                }
+            }
+            self.pump()?;
+            Ok(())
+        })();
+        r.map_err(hr("Media Foundation encode"))?;
+        Ok(self.take())
+    }
+
+    fn collect(&mut self) -> Result<Vec<Packet>> {
+        self.pump().map_err(hr("Media Foundation encode"))?;
+        Ok(self.take())
+    }
+
+    fn drain(&mut self) -> Result<Vec<Packet>> {
+        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
+            .map_err(hr("encoder drain"))?;
+        let started = Instant::now();
+        while !self.pump().map_err(hr("encoder drain"))? && self.events.is_some() {
+            if started.elapsed() >= Duration::from_secs(1) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(self.take())
+    }
+
+    fn header(&self) -> Option<Vec<u8>> {
+        self.header.clone()
+    }
+}
+
+impl Drop for Mft {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            let _ = self.activate.ShutdownObject();
+        }
+    }
+}
+
+/// Media Foundation's AAC encoder, fed straight from the mixer.
+pub struct Aac {
+    transform: IMFTransform,
+    output_size: u32,
+}
+
+// Free-threaded; used by the audio pump only.
+unsafe impl Send for Aac {}
+
+impl Aac {
+    pub fn new() -> Result<Self> {
+        unsafe {
+            let transform: IMFTransform =
+                CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER)
+                    .map_err(hr("AAC encoder"))?;
+            let pcm = audio_type(&MFAudioFormat_PCM, RATE * 4).map_err(hr("AAC type"))?;
+            pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)
+                .map_err(hr("AAC type"))?;
+            let aac =
+                audio_type(&MFAudioFormat_AAC, AUDIO_BYTES_PER_SEC).map_err(hr("AAC type"))?;
+            aac.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)
+                .map_err(hr("AAC type"))?;
+            transform
+                .SetInputType(0, &pcm, 0)
+                .map_err(hr("AAC input type"))?;
+            transform
+                .SetOutputType(0, &aac, 0)
+                .map_err(hr("AAC output type"))?;
+            transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+                .map_err(hr("AAC start"))?;
+            transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                .map_err(hr("AAC start"))?;
+            let info = transform.GetOutputStreamInfo(0).map_err(hr("AAC output"))?;
+            Ok(Self {
+                transform,
+                output_size: info.cbSize.max(1 << 13),
             })
         }
     }
 
-    /// Queues one frame at `time` (100 ns units from the segment start). With the Media
-    /// Foundation encoder, drops the frame when it still holds every pooled texture.
-    pub fn video(&mut self, gpu: &Gpu, src: &ID3D11Texture2D, time: i64) -> Result<()> {
-        let pool = match &mut self.encoder {
-            Video::Direct(enc) => {
-                let packets = enc.encode(gpu, src, time);
-                return self.write_packets(packets);
-            }
-            Video::Retired => return Ok(()),
-            Video::Cpu(staging) => {
-                let pixels = read_back(gpu, staging, src, self.width, self.height)?;
-                let sample = memory_sample(&pixels, time, self.frame)?;
-                return unsafe { self.writer.WriteSample(self.video, &sample) };
-            }
-            Video::Writer(pool) => pool,
-        };
-        unsafe {
-            let sample = match pool.AllocateSample() {
-                Ok(s) => s,
-                Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => return Ok(()),
+    fn outputs(&mut self) -> windows::core::Result<Vec<Packet>> {
+        let mut packets = Vec::new();
+        loop {
+            let buffer = unsafe { MFCreateMemoryBuffer(self.output_size)? };
+            let sample = unsafe { MFCreateSample()? };
+            unsafe { sample.AddBuffer(&buffer)? };
+            let mut out = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: ManuallyDrop::new(Some(sample)),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            }];
+            let mut status = 0;
+            let result = unsafe { self.transform.ProcessOutput(0, &mut out, &mut status) };
+            let [out] = out;
+            let sample = ManuallyDrop::into_inner(out.pSample);
+            drop(ManuallyDrop::into_inner(out.pEvents));
+            match result {
+                Ok(()) => {}
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(packets),
                 Err(e) => return Err(e),
-            };
-            let buffer = sample.GetBufferByIndex(0)?;
-            let dxgi: IMFDXGIBuffer = buffer.cast()?;
-            let mut dst: Option<ID3D11Texture2D> = None;
-            dxgi.GetResource(&ID3D11Texture2D::IID, &mut dst as *mut _ as _)?;
-            crate::capture::copy_picture(
-                gpu,
-                &dst.unwrap(),
-                dxgi.GetSubresourceIndex()?,
-                src,
-                self.width,
-                self.height,
-            );
-            buffer.SetCurrentLength(buffer.GetMaxLength()?)?;
-            sample.SetSampleTime(time)?;
-            sample.SetSampleDuration(self.frame)?;
-            self.writer.WriteSample(self.video, &sample)
-        }
-    }
-
-    /// Stores packets from a direct encoder. On an error the encoder is retired for the rest of
-    /// the segment and new segments use Media Foundation for a minute.
-    fn write_packets(&mut self, packets: Packets) -> Result<()> {
-        let packets = packets.map_err(|e| {
-            log(&format!(
-                "{e}; using the Media Foundation encoder for the next minute"
-            ));
-            *DIRECT_FAILED.lock().unwrap() = Some(std::time::Instant::now());
-            self.encoder = Video::Retired;
-            windows::core::Error::new(E_FAIL, e)
-        })?;
-        for packet in packets {
-            let sample = memory_sample(&packet.data, packet.time, self.frame)?;
-            unsafe {
-                sample.SetUINT32(&MFSampleExtension_CleanPoint, packet.keyframe as u32)?;
-                self.writer.WriteSample(self.video, &sample)?;
+            }
+            if let Some(sample) = sample {
+                let data = sample_bytes(&sample)?;
+                if !data.is_empty() {
+                    packets.push(Packet {
+                        data,
+                        keyframe: true,
+                        time: unsafe { sample.GetSampleTime()? },
+                    });
+                }
             }
         }
-        Ok(())
-    }
-
-    /// Stores the frames a direct encoder finished since the last frame went in. Called
-    /// regularly, so packets reach the file even while the screen is static.
-    pub fn collect(&mut self) -> Result<()> {
-        match &mut self.encoder {
-            Video::Direct(enc) => {
-                let packets = enc.collect();
-                self.write_packets(packets)
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// Queues 16-bit stereo PCM starting at `time` (100 ns units from the segment start).
-    pub fn audio(&self, pcm: &[u8], time: i64) -> Result<()> {
-        let sample = memory_sample(pcm, time, pcm.len() as i64 / 4 * 10_000_000 / RATE as i64)?;
-        unsafe { self.writer.WriteSample(self.audio, &sample) }
-    }
-
-    /// Tells the muxer no video exists up to `time`, so it stops holding audio back while the
-    /// screen is static and produces no frames.
-    pub fn video_gap(&self, time: i64) -> Result<()> {
-        unsafe { self.writer.SendStreamTick(self.video, time) }
-    }
-
-    /// Flushes the encoder and writes the MP4 index.
-    pub fn finish(mut self) -> Result<()> {
-        if let Video::Direct(enc) = &mut self.encoder {
-            let packets = enc.drain();
-            // A stuck encoder only loses this segment's last frames; the file still closes.
-            let _ = self.write_packets(packets);
-        }
-        unsafe { self.writer.Finalize() }
     }
 }
 
-fn staging(gpu: &Gpu, width: u32, height: u32) -> Result<ID3D11Texture2D> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: width,
-        Height: height,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_STAGING,
-        BindFlags: 0,
-        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-        MiscFlags: 0,
-    };
-    let mut tex = None;
-    unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut tex))? };
-    Ok(tex.unwrap())
+impl AudioEncoder for Aac {
+    fn encode(&mut self, pcm: &[u8], time: i64) -> Result<Vec<Packet>> {
+        let duration = pcm.len() as i64 / 4 * TICKS / RATE as i64;
+        let sample = memory_sample(pcm, time, duration).map_err(hr("AAC"))?;
+        unsafe { self.transform.ProcessInput(0, &sample, 0) }.map_err(hr("AAC input"))?;
+        self.outputs().map_err(hr("AAC output"))
+    }
+
+    fn drain(&mut self) -> Result<Vec<Packet>> {
+        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
+            .map_err(hr("AAC drain"))?;
+        self.outputs().map_err(hr("AAC drain"))
+    }
 }
 
-/// Copies src into a tightly packed, top-down BGRA buffer of the encoder's size.
-fn read_back(
-    gpu: &Gpu,
-    staging: &ID3D11Texture2D,
-    src: &ID3D11Texture2D,
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>> {
-    let mut pixels = vec![0u8; (width * height * 4) as usize];
-    unsafe {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        src.GetDesc(&mut desc);
-        let (w, h) = (desc.Width.min(width), desc.Height.min(height));
-        crate::capture::copy_picture(gpu, staging, 0, src, width, height);
-        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-        gpu.ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
-        for y in 0..h as usize {
-            let row = std::slice::from_raw_parts(
-                (map.pData as *const u8).add(y * map.RowPitch as usize),
-                w as usize * 4,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The AAC encoder takes 20 ms pumps of PCM and hands back 1024-frame packets stamped on
+    /// the input's clock, one AAC frame apart. Media Foundation is part of Windows; no GPU.
+    #[test]
+    fn aac_packets_follow_the_input_clock() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
             );
-            pixels[y * width as usize * 4..][..w as usize * 4].copy_from_slice(row);
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
         }
-        gpu.ctx.Unmap(staging, 0);
+        let mut aac = Aac::new().unwrap();
+        let start = 1_000 * TICKS;
+        let pump = RATE as usize / 50;
+        let mut packets = Vec::new();
+        for i in 0..100 {
+            let pcm: Vec<u8> = (0..pump)
+                .flat_map(|n| {
+                    let s = ((((i * pump + n) as f32) * 0.05).sin() * 8000.0) as i16;
+                    [s.to_le_bytes(), s.to_le_bytes()].concat()
+                })
+                .collect();
+            let time = start + (i * pump) as i64 * TICKS / RATE as i64;
+            packets.extend(aac.encode(&pcm, time).unwrap());
+        }
+        packets.extend(aac.drain().unwrap());
+        // Two seconds of input: 93 or 94 frames.
+        assert!((92..=95).contains(&packets.len()), "{}", packets.len());
+        let step = 1024 * TICKS / RATE as i64;
+        assert!(
+            (packets[0].time - start).abs() <= step,
+            "{}",
+            packets[0].time - start
+        );
+        for w in packets.windows(2) {
+            assert!(
+                (w[1].time - w[0].time - step).abs() <= 1,
+                "{}",
+                w[1].time - w[0].time
+            );
+        }
     }
-    Ok(pixels)
 }
-
-const E_FAIL: windows::core::HRESULT = windows::core::HRESULT(0x8000_4005_u32 as i32);

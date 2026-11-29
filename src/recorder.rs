@@ -1,31 +1,48 @@
-use std::collections::VecDeque;
+//! Records the screen and sound into the replay buffer and cuts clips out of it.
+//!
+//! Threads: the capture callback converts each frame on the GPU into one of a few owned
+//! textures and hands it to the encoder thread, dropping the frame when all are busy, so
+//! capture never waits for an encoder. The encoder thread writes video packets into the ring.
+//! The audio pump (every 20 ms) pulls PCM from the mixer on the same clock, encodes it and
+//! writes the AAC packets. A saver thread waits for the packets up to the keypress, then muxes
+//! that window from the ring into an MP4.
+//!
+//! One video encoder and one AAC encoder run for as long as recording does; a new one starts
+//! only for another GPU, a failure, or new encoding settings.
+
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
 use crate::audio::{Mixer, RATE};
 use crate::capture::Gpu;
 use crate::config::Quality;
-use crate::encoder::Encoder;
+use crate::convert::{self, Converter, SLOTS};
+use crate::encoder::{self, AAC_CONFIG, AudioEncoder, Packet, VideoEncoder};
 use crate::log;
-use crate::mp4;
+use crate::mp4::{self, Codec};
+use crate::ring::{self, Ring, VIDEO};
 
-const SEG_SECS: i64 = 10;
 /// How long to wait before building an encoder again after one failed, so a broken driver
 /// costs one attempt a second instead of one per frame.
-const RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+const RETRY: Duration = Duration::from_secs(1);
 /// `TimeSpan` units (100 ns) per second.
 pub const TICKS: i64 = 10_000_000;
+/// How long after the keypress a save waits for the frames and sound captured before it to
+/// come out of the encoders.
+const SETTLE: i64 = TICKS * 3 / 10;
+/// The longest a save waits for that, in real time, before it muxes what is there.
+const SETTLE_LIMIT: Duration = Duration::from_secs(2);
+const AAC_FRAME: i64 = 1024 * TICKS / RATE as i64;
 
 /// The error a clip request gets when there is no recorded history to cut it from.
 pub const NOTHING_RECORDED: &str = "nothing recorded yet";
-
-pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Params {
@@ -36,51 +53,214 @@ pub struct Params {
     pub bitrate_kbps: u32,
 }
 
+impl Params {
+    fn bitrate(&self, (w, h): (u32, u32)) -> u32 {
+        if self.bitrate_kbps > 0 {
+            self.bitrate_kbps * 1000
+        } else {
+            self.quality.bitrate(w, h, self.fps)
+        }
+    }
+
+    /// Whether moving from `self` to `new` needs a new encoder: the clip length does not.
+    fn encoding_differs(&self, new: &Params) -> bool {
+        (self.fps, self.quality, self.bitrate_kbps) != (new.fps, new.quality, new.bitrate_kbps)
+    }
+}
+
 /// What happened to a requested clip, reported back to the tray: its path, size in bytes and
 /// length in `TICKS`.
 pub type Outcome = Result<(PathBuf, u64, i64), String>;
 
-/// A ready encoder: the GPU it runs on, the encoder, its file and the frame duration.
-type Built = (Arc<Gpu>, Encoder, PathBuf, i64);
-
-/// The segment currently being encoded. Timestamps are QPC-based, the same clock as `now_ticks()`.
-struct Active {
-    gpu: Arc<Gpu>,
-    enc: Encoder,
-    path: PathBuf,
-    frame: i64,
-    first: Option<i64>,
-    last: i64,
-    next_due: i64,
-    audio_sent: u64,
-    ticked: i64,
+/// Turns a captured frame into slot `slot` of the recording's owned textures.
+pub trait Convert: Send {
+    fn convert(
+        &mut self,
+        src: &ID3D11Texture2D,
+        picture: (u32, u32),
+        slot: usize,
+    ) -> Result<(), String>;
 }
 
-impl Active {
-    fn new((gpu, enc, path, frame): Built) -> Self {
-        Self {
-            gpu,
-            enc,
-            path,
-            frame,
-            first: None,
-            last: 0,
-            next_due: 0,
-            audio_sent: 0,
-            ticked: 0,
-        }
+impl Convert for Converter {
+    fn convert(
+        &mut self,
+        src: &ID3D11Texture2D,
+        picture: (u32, u32),
+        slot: usize,
+    ) -> Result<(), String> {
+        Converter::convert(self, src, picture, slot)
     }
 }
 
-struct Segment {
-    path: PathBuf,
-    start: i64,
-    end: i64,
+/// Starts the video encoder for a pipeline, on the encoder thread: `(params, bitrate)`.
+pub type StartVideo = Box<dyn FnOnce(&Params, u32) -> Result<Box<dyn VideoEncoder>, String> + Send>;
+
+/// What builds converters and encoders: the GPU in the app, fakes in tests.
+pub trait Factory: Send + Sync {
+    /// The settings actually recorded (a software encoder records less).
+    fn limit(&self, p: Params) -> Params {
+        p
+    }
+    /// A converter for a `canvas`-sized recording, and how to start its encoder. Runs on the
+    /// capture thread, so it must be quick.
+    fn pipeline(&self, canvas: (u32, u32)) -> Result<(Box<dyn Convert>, StartVideo), String>;
+    fn audio(&self) -> Result<Box<dyn AudioEncoder>, String>;
+    /// Moves encoding to `gpu`; true when that is a change.
+    fn set_gpu(&self, _gpu: Arc<Gpu>) -> bool {
+        false
+    }
+}
+
+/// The live video pipeline: the converter used in the capture callback and the channel to
+/// its encoder thread.
+struct Video {
+    conv: Box<dyn Convert>,
+    frames: Sender<(usize, i64)>,
+    /// Slots handed to the encoder thread and not yet read by it.
+    busy: Arc<AtomicUsize>,
+    next: usize,
+    /// Set by the encoder thread when its encoder failed.
+    dead: Arc<AtomicBool>,
+    frame: i64,
+    next_due: i64,
+    first: Option<i64>,
+}
+
+struct Audio {
+    enc: Box<dyn AudioEncoder>,
+    session: u32,
+    /// Where this run of sound starts, and how many frames went in since.
+    first: i64,
+    sent: u64,
+}
+
+/// What the recorder's threads share.
+struct Shared {
+    factory: Arc<dyn Factory>,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    dir: PathBuf,
+    ring: Mutex<Option<Ring>>,
+    /// The clip length setting, in seconds.
+    clip_secs: AtomicU32,
+    /// The current video encoder's bitrate, for sizing the ring.
+    bitrate: AtomicU32,
+    /// The first frame of the running video pipeline; 0 while none runs. Audio follows it.
+    video_start: AtomicI64,
+    /// Where the newest AAC packet in the ring ends; `i64::MIN` while no sound is recorded.
+    audio_mark: AtomicI64,
+    /// Encoder threads still running (a stopped one drains its last packets).
+    threads: AtomicUsize,
+}
+
+impl Shared {
+    fn keep(&self) -> i64 {
+        (self.clip_secs.load(Ordering::Acquire) as i64 + 2) * TICKS
+    }
+
+    /// Opens the ring, or resizes it for the current clip length and bitrate.
+    fn prepare_ring(&self) -> std::io::Result<()> {
+        let mut size = capacity(
+            self.bitrate.load(Ordering::Acquire),
+            self.clip_secs.load(Ordering::Acquire),
+        );
+        let mut ring = self.ring.lock().unwrap();
+        loop {
+            let result = match ring.as_mut() {
+                Some(r) => r.reserve(size),
+                None => {
+                    // Disk Cleanup can empty %TEMP% while Clipper runs.
+                    let _ = fs::create_dir_all(&self.dir);
+                    Ring::create(&self.dir.join("replay.ring"), size, self.keep())
+                        .map(|r| *ring = Some(r))
+                }
+            };
+            match result {
+                Ok(()) => break,
+                // A nearly full disk still records, just less of it.
+                Err(e) if size > MIN_RING => {
+                    log(&format!("replay buffer of {} MB failed: {e}", size >> 20));
+                    size /= 2;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let keep = self.keep();
+        ring.as_mut().unwrap().set_keep(keep);
+        Ok(())
+    }
+
+    fn append(
+        &self,
+        track: u8,
+        session: u32,
+        pts: i64,
+        duration: i64,
+        key: bool,
+        data: &[u8],
+    ) -> bool {
+        let mut ring = self.ring.lock().unwrap();
+        let Some(ring) = ring.as_mut() else {
+            return false;
+        };
+        match ring.append(track, session, pts, duration, key, data) {
+            Ok(()) => true,
+            Err(e) => {
+                log(&format!("replay buffer write failed: {e}"));
+                false
+            }
+        }
+    }
+
+    fn session(&self, codec: Codec) -> Option<u32> {
+        self.ring.lock().unwrap().as_mut().map(|r| r.session(codec))
+    }
+
+    /// Muxes `[from, end)` from the ring into `out`.
+    fn save(&self, from: i64, end: i64, out: &PathBuf) -> Outcome {
+        let (window, file) = {
+            let ring = self.ring.lock().unwrap();
+            let ring = ring.as_ref().ok_or(NOTHING_RECORDED)?;
+            let window = ring.window(from, end).ok_or(NOTHING_RECORDED)?;
+            (window, ring.reader().map_err(|e| e.to_string())?)
+        };
+        let _ = out.parent().map(fs::create_dir_all);
+        let length = mp4::write_clip(
+            &window,
+            |e, buf| {
+                ring::read(&file, e, buf)?;
+                // Checked after reading: recording only moves forward, so bytes still
+                // intact now were intact while they were read.
+                let ring = self.ring.lock().unwrap();
+                if ring.as_ref().is_some_and(|r| r.intact(e)) {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other(
+                        "recording overwrote part of this clip while it was being saved",
+                    ))
+                }
+            },
+            out,
+        )
+        .map_err(|e| e.to_string())?;
+        let bytes = fs::metadata(out).map_err(|e| e.to_string())?.len();
+        Ok((out.clone(), bytes, length))
+    }
+}
+
+/// The smallest replay buffer worth recording into.
+const MIN_RING: u64 = 64 << 20;
+
+/// Bytes the ring needs for `clip_secs` at `bitrate`: the peak rate plus sound, the keyframe
+/// interval before the clip, and a quarter more for scenes busier than the average.
+fn capacity(bitrate: u32, clip_secs: u32) -> u64 {
+    let per_sec = (bitrate as u64 / 3 * 4 + 160_000) / 8;
+    (per_sec * (clip_secs as u64 + 4) * 5 / 4 + (16 << 20)).max(MIN_RING)
 }
 
 enum Job {
-    Finish(Active),
     Save {
+        from: i64,
         end: i64,
         out: PathBuf,
     },
@@ -88,354 +268,489 @@ enum Job {
     Flush(Sender<()>),
 }
 
-/// Records the screen into short MP4 segments on disk and keeps only the last clip's worth,
-/// so memory stays flat no matter how long it runs.
 pub struct Recorder {
-    gpu: Mutex<Arc<Gpu>>,
-    dir: PathBuf,
-    seq: AtomicU64,
-    size: Mutex<(u32, u32)>,
+    shared: Arc<Shared>,
     params: Mutex<Params>,
-    clip_secs: Arc<AtomicU64>,
-    active: Mutex<Option<Active>>,
-    // Built shortly before a rotation so switching segments never stalls the capture thread.
-    spare: Mutex<Option<Built>>,
-    refilling: AtomicBool,
-    /// Bumped whenever the spare is thrown away, so one still being built for the old size,
-    /// GPU or settings is not kept.
-    generation: AtomicU64,
-    /// When building an encoder last failed.
-    build_failed: Mutex<Option<std::time::Instant>>,
+    /// The size recordings are made at: the monitor's, while nothing else is known.
+    canvas: Mutex<Option<(u32, u32)>>,
+    video: Mutex<Option<Video>>,
+    audio: Mutex<Option<Audio>>,
+    /// When building a pipeline last failed.
+    failed: Mutex<Option<Instant>>,
     /// Off between `stop` and `run`: a frame still in flight from a closed capture session must
-    /// not start a new segment.
+    /// not start a new pipeline.
     running: AtomicBool,
     jobs: Sender<Job>,
 }
 
 impl Recorder {
-    /// Encoding starts with the first frame, once the size of the captured picture is known.
     pub fn new(
-        gpu: Arc<Gpu>,
+        factory: Arc<dyn Factory>,
         dir: PathBuf,
         params: Params,
+        clock: Arc<dyn Fn() -> i64 + Send + Sync>,
         on_saved: impl Fn(Outcome) + Send + 'static,
     ) -> Arc<Self> {
         let (jobs, rx) = mpsc::channel();
-        let clip_secs = Arc::new(AtomicU64::new(params.clip_secs as u64));
-        let secs = clip_secs.clone();
-        thread::spawn(move || finisher(rx, &secs, on_saved));
-        Arc::new(Self {
-            gpu: Mutex::new(gpu),
+        let shared = Arc::new(Shared {
+            factory,
+            clock,
             dir,
-            seq: AtomicU64::new(0),
-            size: Mutex::new((0, 0)),
+            ring: Mutex::new(None),
+            clip_secs: AtomicU32::new(params.clip_secs),
+            bitrate: AtomicU32::new(0),
+            video_start: AtomicI64::new(0),
+            audio_mark: AtomicI64::new(i64::MIN),
+            threads: AtomicUsize::new(0),
+        });
+        let saver = shared.clone();
+        thread::spawn(move || save_jobs(rx, &saver, on_saved));
+        Arc::new(Self {
+            shared,
             params: Mutex::new(params),
-            clip_secs,
-            active: Mutex::new(None),
-            spare: Mutex::new(None),
-            refilling: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
-            build_failed: Mutex::new(None),
+            canvas: Mutex::new(None),
+            video: Mutex::new(None),
+            audio: Mutex::new(None),
+            failed: Mutex::new(None),
             running: AtomicBool::new(false),
             jobs,
         })
     }
 
-    fn backing_off(&self) -> bool {
-        self.build_failed
-            .lock()
-            .unwrap()
-            .is_some_and(|at| at.elapsed() < RETRY)
-    }
-
-    fn new_encoder(&self) -> Result<Built, BoxError> {
-        if self.backing_off() {
-            return Err("the last encoder setup failed; retrying shortly".into());
+    /// Accepts frames again; the next one starts the encoders if none run. `canvas` is the size
+    /// to record at when a new encoder starts (the monitor's resolution).
+    pub fn run(&self, canvas: Option<(u32, u32)>) {
+        if canvas.is_some() {
+            *self.canvas.lock().unwrap() = canvas;
         }
-        let gpu = self.gpu.lock().unwrap().clone();
-        let path = self.dir.join(format!(
-            "seg_{}.mp4",
-            self.seq.fetch_add(1, Ordering::Relaxed)
-        ));
-        let (w, h) = *self.size.lock().unwrap();
-        let mut p = *self.params.lock().unwrap();
-        if gpu.software || !crate::capture::hardware_encoder() {
-            // CPU encoding: keep it light enough to leave the game its processor.
-            p.fps = p.fps.min(30);
-            p.quality = Quality::Low;
-            p.bitrate_kbps = 0;
-        }
-        let bitrate = if p.bitrate_kbps > 0 {
-            p.bitrate_kbps * 1000
-        } else {
-            p.quality.bitrate(w, h, p.fps)
-        };
-        // Disk Cleanup can empty %TEMP% while Clipper runs; the next segment recreates the folder.
-        let _ = fs::create_dir_all(&self.dir);
-        let enc = Encoder::new(&gpu, &path, w, h, p.fps, bitrate).inspect_err(|_| {
-            *self.build_failed.lock().unwrap() = Some(std::time::Instant::now());
-            // The sink writer may have created the file before a later step failed.
-            let _ = fs::remove_file(&path);
-        })?;
-        Ok((gpu, enc, path, TICKS / p.fps as i64))
-    }
-
-    /// Throws away the spare encoder, built for an old size, GPU or setting, along with any
-    /// spare still being built, and deletes its unused file.
-    fn discard_spare(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        if let Some((_, enc, path, _)) = self.spare.lock().unwrap().take() {
-            drop(enc);
-            let _ = fs::remove_file(path);
-        }
-    }
-
-    fn refill_spare(self: &Arc<Self>) {
-        if self.spare.lock().unwrap().is_some()
-            || self.backing_off()
-            || self.refilling.swap(true, Ordering::AcqRel)
-        {
-            return;
-        }
-        let me = self.clone();
-        let generation = self.generation.load(Ordering::Acquire);
-        thread::spawn(move || {
-            match me.new_encoder() {
-                Ok(e) => {
-                    let mut spare = me.spare.lock().unwrap();
-                    // Kept only if nothing changed the size, GPU or settings meanwhile.
-                    if me.generation.load(Ordering::Acquire) == generation {
-                        *spare = Some(e);
-                    } else {
-                        drop(spare);
-                        let (_, enc, path, _) = e;
-                        drop(enc);
-                        let _ = fs::remove_file(path);
-                    }
-                }
-                Err(e) => log(&format!("encoder setup failed: {e}")),
-            }
-            me.refilling.store(false, Ordering::Release);
-        });
-    }
-
-    fn finish(&self, old: Option<Active>) {
-        if let Some(old) = old {
-            let _ = self.jobs.send(Job::Finish(old));
-        }
-    }
-
-    /// Closes the running segment (it gets finalized in the background) and starts a new one.
-    pub fn cut(self: &Arc<Self>) {
-        let spare = self.spare.lock().unwrap().take();
-        let next = match spare.map_or_else(|| self.new_encoder(), Ok) {
-            Ok(e) => Some(Active::new(e)),
-            Err(e) => {
-                log(&format!("encoder setup failed: {e}"));
-                None
-            }
-        };
-        let old = std::mem::replace(&mut *self.active.lock().unwrap(), next);
-        self.finish(old);
-    }
-
-    /// Accepts frames again; the next one starts a segment.
-    pub fn run(&self) {
         self.running.store(true, Ordering::Release);
     }
 
-    /// Stops encoding (pause, or nothing to record); the recorded history stays available for
-    /// a clip.
+    /// Stops recording (pause, sleep, or nothing to record); the recorded history stays
+    /// available for a clip. The encoders finish their last packets in the background.
     pub fn stop(&self) {
         self.running.store(false, Ordering::Release);
-        self.discard_spare();
-        let old = self.active.lock().unwrap().take();
-        self.finish(old);
+        self.end_video();
+        if let Some(mut a) = self.audio.lock().unwrap().take() {
+            let packets = a.enc.drain();
+            self.write_audio(&a, packets);
+        }
     }
 
-    /// Matches the encoder to the captured picture and starts encoding if it was stopped.
-    fn set_size(self: &Arc<Self>, size: (u32, u32)) {
-        let changed = std::mem::replace(&mut *self.size.lock().unwrap(), size) != size;
-        if changed || self.active.lock().unwrap().is_none() {
-            // A clip never spans two sizes: mp4::join keeps the run that covers most of it.
-            self.discard_spare();
-            self.cut();
-        }
+    fn end_video(&self) {
+        self.shared.video_start.store(0, Ordering::Release);
+        // Dropping the channel tells the encoder thread to drain and end.
+        drop(self.video.lock().unwrap().take());
+    }
+
+    /// Starts new encoders with the next frame.
+    pub fn restart(&self) {
+        self.end_video();
     }
 
     /// Moves encoding to another GPU; call it before starting a capture session on that GPU.
-    pub fn set_gpu(self: &Arc<Self>, gpu: Arc<Gpu>) {
-        if Arc::ptr_eq(&self.gpu.lock().unwrap(), &gpu) {
-            return;
-        }
-        *self.gpu.lock().unwrap() = gpu;
-        self.discard_spare();
-        if self.active.lock().unwrap().is_some() {
-            self.cut();
+    pub fn set_gpu(&self, gpu: Arc<Gpu>) {
+        if self.shared.factory.set_gpu(gpu) {
+            self.restart();
         }
     }
 
-    /// Applies new recording settings from the next segment on.
-    pub fn set_params(self: &Arc<Self>, p: Params) {
-        self.clip_secs.store(p.clip_secs as u64, Ordering::Release);
-        let changed = std::mem::replace(&mut *self.params.lock().unwrap(), p) != p;
-        if changed && self.active.lock().unwrap().is_some() {
-            self.discard_spare();
-            self.cut();
+    /// Applies new settings. New encoding settings restart the encoder; a new clip length
+    /// only resizes the replay buffer.
+    pub fn set_params(&self, p: Params) {
+        let old = std::mem::replace(&mut *self.params.lock().unwrap(), p);
+        self.shared.clip_secs.store(p.clip_secs, Ordering::Release);
+        if old.encoding_differs(&p) {
+            self.restart();
+        } else if old.clip_secs != p.clip_secs
+            && self.shared.ring.lock().unwrap().is_some()
+            && let Err(e) = self.shared.prepare_ring()
+        {
+            log(&format!("replay buffer resize failed: {e}"));
         }
     }
 
-    /// Saves the last `clip_secs` seconds ending at `end` to `out`.
-    pub fn save(self: &Arc<Self>, end: i64, out: PathBuf) {
-        if self.active.lock().unwrap().is_some() {
-            self.cut();
-        }
-        let _ = self.jobs.send(Job::Save { end, out });
+    /// Saves the `clip_secs` seconds (the setting at this moment) ending at `end` to `out`.
+    pub fn save(&self, end: i64, out: PathBuf) {
+        let secs = self.params.lock().unwrap().clip_secs as i64;
+        let _ = self.jobs.send(Job::Save {
+            from: end - secs * TICKS,
+            end,
+            out,
+        });
     }
 
-    /// Encodes the `size` picture in the top-left corner of `tex`. The first frame, or one of
-    /// another size (a resized window), starts a segment with an encoder of that size.
-    pub fn on_frame(self: &Arc<Self>, tex: &ID3D11Texture2D, ts: i64, size: (u32, u32)) {
+    /// Takes a captured frame: the `size` picture in the top-left corner of `tex`.
+    pub fn on_frame(&self, tex: &ID3D11Texture2D, ts: i64, size: (u32, u32)) {
+        self.frame(ts, size, |c, slot| c.convert(tex, size, slot));
+    }
+
+    fn frame(
+        &self,
+        ts: i64,
+        picture: (u32, u32),
+        convert: impl FnOnce(&mut dyn Convert, usize) -> Result<(), String>,
+    ) {
         if !self.running.load(Ordering::Acquire) {
             return;
         }
-        if *self.size.lock().unwrap() != size || self.active.lock().unwrap().is_none() {
-            self.set_size(size);
-        }
-        let mut guard = self.active.lock().unwrap();
-        let age = guard.as_ref().and_then(|a| a.first).map_or(0, |f| ts - f);
-        if age >= (SEG_SECS - 2) * TICKS {
-            self.refill_spare();
-        }
-        if age >= SEG_SECS * TICKS
-            && let Some(spare) = self.spare.lock().unwrap().take()
+        let mut guard = self.video.lock().unwrap();
+        if guard
+            .as_ref()
+            .is_some_and(|v| v.dead.load(Ordering::Acquire))
         {
-            let old = guard.replace(Active::new(spare));
-            self.finish(old);
+            *guard = None;
+            self.shared.video_start.store(0, Ordering::Release);
+            *self.failed.lock().unwrap() = Some(Instant::now());
         }
-        let Some(a) = guard.as_mut() else { return };
-        // Cap the frame rate on high-refresh monitors. Half a frame of slack keeps content that a
-        // 144 Hz display presents at uneven 14/21 ms intervals; the average stays on target.
-        if a.first.is_some() && ts < a.next_due - a.frame / 2 {
-            return;
-        }
-        a.next_due = if ts > a.next_due + a.frame {
-            ts + a.frame
-        } else {
-            a.next_due + a.frame
-        };
-        let first = *a.first.get_or_insert(ts);
-        a.last = ts;
-        let res = a.enc.video(&a.gpu, tex, ts - first);
-        if let Err(e) = res {
-            log(&format!("video encode failed: {e}"));
-        }
-    }
-
-    /// Feeds the segment the audio due up to `now`, on the same clock as the video frames.
-    /// Returns true when a gap (sleep, a stalled PC) ended the segment: the caller restarts
-    /// capture so the next segment gets a first frame even on a still screen.
-    pub fn pump_audio(&self, now: i64, mixer: &Mixer) -> bool {
-        let mut guard = self.active.lock().unwrap();
-        let Some(a) = guard.as_mut() else {
-            return false;
-        };
-        let Some(first) = a.first else { return false };
-        // Frames the encoder finished since the last one went in, before any gap is marked.
-        if let Err(e) = a.enc.collect() {
-            log(&format!("video encode failed: {e}"));
-        }
-        let Some(frames) = audio_due(first, now, a.audio_sent) else {
-            log("recording resumed after a gap; starting a new segment");
-            let old = guard.take();
-            drop(guard);
-            self.finish(old);
-            return true;
-        };
-        if frames == 0 {
-            return false;
-        }
-        let due = a.audio_sent + frames;
-        let pcm = mixer.take(frames as usize);
-        let time = (a.audio_sent as i128 * TICKS as i128 / RATE as i128) as i64;
-        a.audio_sent = due;
-        // Mark the video gap while the screen is static; 100 ms of slack keeps late frames in order.
-        let quiet_until = now - TICKS / 10;
-        if quiet_until > a.last + a.frame && now - a.ticked >= TICKS / 4 {
-            a.ticked = now;
-            if let Err(e) = a.enc.video_gap(quiet_until - first) {
-                log(&format!("video gap failed: {e}"));
+        if guard.is_none() {
+            if self
+                .failed
+                .lock()
+                .unwrap()
+                .is_some_and(|at| at.elapsed() < RETRY)
+            {
+                return;
+            }
+            match self.start_video(picture) {
+                Ok(v) => *guard = Some(v),
+                Err(e) => {
+                    log(&format!("encoder setup failed: {e}"));
+                    *self.failed.lock().unwrap() = Some(Instant::now());
+                    return;
+                }
             }
         }
-        if let Err(e) = a.enc.audio(&pcm, time) {
-            log(&format!("audio encode failed: {e}"));
+        let v = guard.as_mut().unwrap();
+        // Cap the frame rate on high-refresh monitors. Half a frame of slack keeps content that a
+        // 144 Hz display presents at uneven 14/21 ms intervals; the average stays on target.
+        if v.first.is_some() && ts < v.next_due - v.frame / 2 {
+            return;
         }
-        false
+        // Every slot still waits for the encoder: drop this frame rather than wait.
+        if v.busy.load(Ordering::Acquire) >= SLOTS {
+            return;
+        }
+        let slot = v.next;
+        if let Err(e) = convert(v.conv.as_mut(), slot) {
+            log(&format!("frame conversion failed: {e}"));
+            return;
+        }
+        v.next = (slot + 1) % SLOTS;
+        v.busy.fetch_add(1, Ordering::AcqRel);
+        if v.frames.send((slot, ts)).is_err() {
+            v.dead.store(true, Ordering::Release);
+            return;
+        }
+        v.next_due = if ts > v.next_due + v.frame {
+            ts + v.frame
+        } else {
+            v.next_due + v.frame
+        };
+        if v.first.is_none() {
+            v.first = Some(ts);
+            self.shared.video_start.store(ts, Ordering::Release);
+        }
     }
 
-    /// Returns once every segment handed over so far is finalized and every requested clip is
-    /// written, or after `timeout`.
-    pub fn flush(&self, timeout: std::time::Duration) {
+    fn start_video(&self, picture: (u32, u32)) -> Result<Video, String> {
+        let p = self.shared.factory.limit(*self.params.lock().unwrap());
+        let canvas = convert::canvas(self.canvas.lock().unwrap().unwrap_or(picture));
+        let (conv, start) = self.shared.factory.pipeline(canvas)?;
+        let bitrate = p.bitrate(canvas);
+        let (tx, rx) = mpsc::channel();
+        let busy = Arc::new(AtomicUsize::new(0));
+        let dead = Arc::new(AtomicBool::new(false));
+        let (shared, b, d) = (self.shared.clone(), busy.clone(), dead.clone());
+        shared.threads.fetch_add(1, Ordering::AcqRel);
+        thread::spawn(move || {
+            let com = unsafe {
+                windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                )
+            }
+            .is_ok();
+            encode_video(&shared, start, &p, bitrate, canvas, rx, &b, &d);
+            shared.threads.fetch_sub(1, Ordering::AcqRel);
+            if com {
+                unsafe { windows::Win32::System::Com::CoUninitialize() };
+            }
+        });
+        Ok(Video {
+            conv,
+            frames: tx,
+            busy,
+            next: 0,
+            dead,
+            frame: TICKS / p.fps.max(1) as i64,
+            next_due: 0,
+            first: None,
+        })
+    }
+
+    /// Encodes the sound due up to `now`, on the same clock as the video frames. Returns true
+    /// when the video encoder failed and capture should restart: a still screen sends no frame
+    /// that would start a new one.
+    pub fn pump_audio(&self, now: i64, mixer: &Mixer) -> bool {
+        let restart = self.wants_frame();
+        self.pump(now, |n| mixer.take(n));
+        restart
+    }
+
+    /// True once, a while after the video pipeline failed, while recording.
+    fn wants_frame(&self) -> bool {
+        let mut video = self.video.lock().unwrap();
+        let mut failed = self.failed.lock().unwrap();
+        if video
+            .as_ref()
+            .is_some_and(|v| v.dead.load(Ordering::Acquire))
+        {
+            *video = None;
+            self.shared.video_start.store(0, Ordering::Release);
+            *failed = Some(Instant::now());
+        }
+        let due = video.is_none()
+            && self.running.load(Ordering::Acquire)
+            && failed.is_some_and(|at| at.elapsed() >= RETRY);
+        if due {
+            *failed = None;
+        }
+        due
+    }
+
+    fn pump(&self, now: i64, take: impl FnOnce(usize) -> Vec<u8>) {
+        let start = self.shared.video_start.load(Ordering::Acquire);
+        let mut guard = self.audio.lock().unwrap();
+        // Sound starts with the first frame and goes on while a new video encoder starts.
+        if !self.running.load(Ordering::Acquire) || (guard.is_none() && start == 0) {
+            return;
+        }
+        if guard.is_none() {
+            let built = self.shared.factory.audio().and_then(|enc| {
+                let codec = Codec::Aac {
+                    config: AAC_CONFIG.to_vec(),
+                    channels: 2,
+                    rate: RATE,
+                };
+                let session = self.shared.session(codec).ok_or("no replay buffer yet")?;
+                Ok(Audio {
+                    enc,
+                    session,
+                    first: start,
+                    sent: 0,
+                })
+            });
+            match built {
+                Ok(a) => *guard = Some(a),
+                Err(e) => {
+                    log(&format!("audio encoder setup failed: {e}"));
+                    return;
+                }
+            }
+        }
+        let a = guard.as_mut().unwrap();
+        let Some(frames) = audio_due(a.first, now, a.sent) else {
+            // Sleep or a stalled PC: the missing time is no part of any clip. The sound starts
+            // over at `now` instead of filling the gap with silence.
+            log("recording resumed after a gap");
+            let packets = a.enc.drain();
+            let a = guard.take().unwrap();
+            self.write_audio(&a, packets);
+            if let Ok(enc) = self.shared.factory.audio() {
+                *guard = Some(Audio {
+                    enc,
+                    first: now,
+                    sent: 0,
+                    ..a
+                });
+            }
+            return;
+        };
+        if frames == 0 {
+            return;
+        }
+        let pcm = take(frames as usize);
+        let time = a.first + (a.sent as i128 * TICKS as i128 / RATE as i128) as i64;
+        a.sent += frames;
+        let packets = a.enc.encode(&pcm, time);
+        self.write_audio(a, packets);
+    }
+
+    fn write_audio(&self, a: &Audio, packets: Result<Vec<Packet>, String>) {
+        match packets {
+            Ok(packets) => {
+                for p in packets {
+                    if self
+                        .shared
+                        .append(1, a.session, p.time, AAC_FRAME, true, &p.data)
+                    {
+                        self.shared
+                            .audio_mark
+                            .store(p.time + AAC_FRAME, Ordering::Release);
+                    }
+                }
+            }
+            Err(e) => log(&format!("audio encode failed: {e}")),
+        }
+    }
+
+    /// Returns once every requested clip is written and the encoders have stored their last
+    /// packets, or after `timeout`.
+    pub fn flush(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
         let (tx, rx) = mpsc::channel();
         if self.jobs.send(Job::Flush(tx)).is_ok() {
             let _ = rx.recv_timeout(timeout);
         }
+        while self.shared.threads.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// For Quit: stops, writes what was asked for, and closes the replay buffer so its folder
+    /// can be deleted.
+    pub fn close(&self, timeout: Duration) {
+        self.stop();
+        self.flush(timeout);
+        *self.shared.ring.lock().unwrap() = None;
     }
 }
 
-/// Audio frames due at `now` for a segment that started at `first` and has `sent` frames, or
-/// None when more than a second is missing: the PC slept or the pump stalled, and filling that
-/// gap with silence would allocate it all at once (gigabytes after a night) and pad the clip.
+/// Audio frames due at `now` for a run of sound that started at `first` and has `sent` frames,
+/// or None when more than a second is missing: the PC slept or the pump stalled, and filling
+/// that gap with silence would allocate it all at once (gigabytes after a night) and pad the
+/// clip.
 fn audio_due(first: i64, now: i64, sent: u64) -> Option<u64> {
     let due = ((now - first).max(0) as i128 * RATE as i128 / TICKS as i128) as u64;
     Some(due.saturating_sub(sent)).filter(|&n| n <= RATE as u64)
 }
 
-fn finisher(rx: Receiver<Job>, clip_secs: &AtomicU64, on_saved: impl Fn(Outcome)) {
-    let mut segs: VecDeque<Segment> = VecDeque::new();
-    for job in rx {
-        let keep = clip_secs.load(Ordering::Acquire) as i64 * TICKS;
-        match job {
-            Job::Finish(a) => {
-                let (path, first, last) = (a.path, a.first, a.last);
-                // A static screen yields no new frames, but audio keeps running up to the cut.
-                let heard = (a.audio_sent as i128 * TICKS as i128 / RATE as i128) as i64;
-                match (a.enc.finish(), first) {
-                    (Ok(()), Some(start)) => segs.push_back(Segment {
-                        path,
-                        start,
-                        end: (last + a.frame).max(start + heard),
-                    }),
-                    (r, _) => {
-                        if let Err(e) = r {
-                            log(&format!("segment finalize failed: {e}"));
-                        }
-                        let _ = fs::remove_file(path);
-                    }
+/// The encoder thread: frames in, packets into the ring, until the pipeline is dropped.
+#[allow(clippy::too_many_arguments)]
+fn encode_video(
+    shared: &Shared,
+    start: StartVideo,
+    p: &Params,
+    bitrate: u32,
+    canvas: (u32, u32),
+    frames: Receiver<(usize, i64)>,
+    busy: &AtomicUsize,
+    dead: &AtomicBool,
+) {
+    shared.bitrate.store(bitrate, Ordering::Release);
+    if let Err(e) = shared.prepare_ring() {
+        log(&format!("cannot create the replay buffer: {e}"));
+        dead.store(true, Ordering::Release);
+        return;
+    }
+    let mut enc = match start(p, bitrate) {
+        Ok(enc) => enc,
+        Err(e) => {
+            log(&format!("encoder setup failed: {e}"));
+            dead.store(true, Ordering::Release);
+            return;
+        }
+    };
+    let mut out = VideoOut {
+        canvas,
+        frame: TICKS / p.fps.max(1) as i64,
+        codec: None,
+        session: 0,
+        need_key: true,
+    };
+    loop {
+        let result = match frames.recv_timeout(Duration::from_millis(20)) {
+            Ok((slot, ts)) => {
+                let r = enc.encode(slot, ts);
+                busy.fetch_sub(1, Ordering::AcqRel);
+                r
+            }
+            // Asynchronous encoders finish frames between inputs; store them even while the
+            // screen is still.
+            Err(RecvTimeoutError::Timeout) => enc.collect(),
+            Err(RecvTimeoutError::Disconnected) => {
+                match enc.drain() {
+                    Ok(packets) => out.write(shared, enc.as_ref(), packets),
+                    // A stuck encoder only loses its last frames.
+                    Err(e) => log(&format!("encoder drain failed: {e}")),
                 }
-                // Drop the oldest segment once the rest still covers a full clip.
-                while segs.len() > 1 && segs[segs.len() - 1].end - segs[1].start >= keep + TICKS {
-                    let _ = fs::remove_file(segs.pop_front().unwrap().path);
+                return;
+            }
+        };
+        match result {
+            Ok(packets) => out.write(shared, enc.as_ref(), packets),
+            Err(e) => {
+                log(&format!("video encode failed: {e}"));
+                dead.store(true, Ordering::Release);
+                return;
+            }
+        }
+    }
+}
+
+/// Turns an encoder session's packets into ring entries.
+struct VideoOut {
+    canvas: (u32, u32),
+    frame: i64,
+    codec: Option<Codec>,
+    session: u32,
+    /// Until a keyframe is stored, later frames cannot be decoded: skip them.
+    need_key: bool,
+}
+
+impl VideoOut {
+    fn write(&mut self, shared: &Shared, enc: &dyn VideoEncoder, packets: Vec<Packet>) {
+        for p in packets {
+            let (sample, sets) = mp4::h264_sample(&p.data);
+            let sets = sets.or_else(|| {
+                p.keyframe
+                    .then(|| enc.header().and_then(|h| mp4::h264_sample(&h).1))
+                    .flatten()
+            });
+            if let Some((sps, pps)) = sets.filter(|(sps, _)| sps.len() >= 4) {
+                let codec = Codec::H264 {
+                    width: self.canvas.0 as u16,
+                    height: self.canvas.1 as u16,
+                    sps,
+                    pps,
+                };
+                if self.codec.as_ref() != Some(&codec) {
+                    let Some(session) = shared.session(codec.clone()) else {
+                        continue;
+                    };
+                    self.session = session;
+                    self.codec = Some(codec);
                 }
             }
-            Job::Save { end, out } => {
-                let from = end - keep;
-                let sources: Vec<mp4::Source> = segs
-                    .iter()
-                    .filter(|s| s.end > from)
-                    .map(|s| mp4::Source {
-                        path: s.path.clone(),
-                        start: s.start,
-                    })
-                    .collect();
-                let result = if sources.is_empty() {
-                    Err(NOTHING_RECORDED.to_string())
-                } else {
-                    let _ = out.parent().map(fs::create_dir_all);
-                    mp4::join(&sources, from, &out)
-                        .and_then(|length| Ok((out.clone(), fs::metadata(&out)?.len(), length)))
-                        .map_err(|e| e.to_string())
-                };
+            if self.codec.is_none() || (self.need_key && !p.keyframe) || sample.is_empty() {
+                continue;
+            }
+            let stored =
+                shared.append(VIDEO, self.session, p.time, self.frame, p.keyframe, &sample);
+            self.need_key = !stored;
+        }
+    }
+}
+
+fn save_jobs(rx: Receiver<Job>, shared: &Shared, on_saved: impl Fn(Outcome)) {
+    for job in rx {
+        match job {
+            Job::Save { from, end, out } => {
+                // Frames and sound captured before the keypress are still on their way through
+                // the encoders; give them a moment, never more than a couple of seconds.
+                let waited = Instant::now();
+                while waited.elapsed() < SETTLE_LIMIT {
+                    let mark = shared.audio_mark.load(Ordering::Acquire);
+                    let audio_done = mark == i64::MIN
+                        || shared.video_start.load(Ordering::Acquire) == 0
+                        || mark >= end - AAC_FRAME;
+                    if (shared.clock)() >= end + SETTLE && audio_done {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let result = shared.save(from, end, &out);
                 match &result {
                     Ok((p, ..)) => log(&format!("clip saved: {}", p.display())),
                     Err(e) => log(&format!("clip failed: {e}")),
@@ -449,12 +764,73 @@ fn finisher(rx: Receiver<Job>, clip_secs: &AtomicU64, on_saved: impl Fn(Outcome)
     }
 }
 
+/// The real thing: converters and encoders on a GPU.
+pub struct Hardware {
+    gpu: Mutex<Arc<Gpu>>,
+}
+
+impl Hardware {
+    pub fn new(gpu: Arc<Gpu>) -> Self {
+        Self {
+            gpu: Mutex::new(gpu),
+        }
+    }
+
+    fn software(gpu: &Gpu) -> bool {
+        gpu.software || !crate::capture::hardware_encoder()
+    }
+}
+
+impl Factory for Hardware {
+    fn limit(&self, mut p: Params) -> Params {
+        if Self::software(&self.gpu.lock().unwrap()) {
+            // CPU encoding: keep it light enough to leave the game its processor.
+            p.fps = p.fps.min(30);
+            p.quality = Quality::Low;
+            p.bitrate_kbps = 0;
+        }
+        p
+    }
+
+    fn pipeline(&self, canvas: (u32, u32)) -> Result<(Box<dyn Convert>, StartVideo), String> {
+        let gpu = self.gpu.lock().unwrap().clone();
+        let conv = Converter::new(gpu.clone(), canvas)?;
+        let slots = conv.slots();
+        let start: StartVideo = Box::new(move |p, bitrate| {
+            let backend = encoder::backend(&gpu);
+            let (enc, used) = encoder::video(&gpu, slots, backend, canvas, p.fps, bitrate)?;
+            log(&format!(
+                "encoding {}x{} at {} fps, {} kbps with {used:?}",
+                canvas.0,
+                canvas.1,
+                p.fps,
+                bitrate / 1000
+            ));
+            Ok(enc)
+        });
+        Ok((Box::new(conv), start))
+    }
+
+    fn audio(&self) -> Result<Box<dyn AudioEncoder>, String> {
+        Ok(Box::new(encoder::Aac::new()?))
+    }
+
+    fn set_gpu(&self, gpu: Arc<Gpu>) -> bool {
+        let mut current = self.gpu.lock().unwrap();
+        !Arc::ptr_eq(&current, &gpu) && {
+            *current = gpu;
+            true
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mp4::tests::{find, tracks};
 
     #[test]
-    fn audio_is_pumped_in_small_steps_and_a_long_gap_ends_the_segment() {
+    fn audio_is_pumped_in_small_steps_and_a_long_gap_is_skipped() {
         let start = 1_000 * TICKS;
         // The usual 20 ms pump.
         assert_eq!(
@@ -475,5 +851,529 @@ mod tests {
             audio_due(start, start + 11 * TICKS + TICKS / 50, sent),
             None
         );
+    }
+
+    #[test]
+    fn the_ring_is_sized_for_the_clip_and_bitrate() {
+        // 30 s at 15 Mbps: about 100 MB; 10 minutes at 100 Mbps: about 13 GB.
+        let small = capacity(15_000_000, 30);
+        assert!((90 << 20..130 << 20).contains(&small), "{}", small >> 20);
+        let large = capacity(100_000_000, 600);
+        assert!(
+            (12_000 << 20..14_000 << 20).contains(&large),
+            "{}",
+            large >> 20
+        );
+        assert_eq!(capacity(1_000_000, 5), MIN_RING);
+    }
+
+    /// A fake H.264 encoder: a keyframe (with SPS/PPS that carry the bitrate, so two settings
+    /// give two codec descriptions) every `gop` frames.
+    struct FakeVideo {
+        n: u64,
+        gop: u64,
+        tag: u8,
+    }
+
+    impl VideoEncoder for FakeVideo {
+        fn encode(&mut self, _slot: usize, time: i64) -> Result<Vec<Packet>, String> {
+            let key = self.n.is_multiple_of(self.gop);
+            self.n += 1;
+            let mut data = Vec::new();
+            if key {
+                data.extend_from_slice(&[0, 0, 0, 1, 0x67, 100, 0, 40, self.tag]);
+                data.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xEE]);
+            }
+            data.extend_from_slice(&[0, 0, 0, 1, if key { 0x65 } else { 0x41 }, 7, 7, 7]);
+            Ok(vec![Packet {
+                data,
+                keyframe: key,
+                time,
+            }])
+        }
+        fn collect(&mut self) -> Result<Vec<Packet>, String> {
+            Ok(Vec::new())
+        }
+        fn drain(&mut self) -> Result<Vec<Packet>, String> {
+            Ok(Vec::new())
+        }
+        fn header(&self) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    /// A fake AAC encoder: one packet per 1024 frames, stamped on the input clock.
+    struct FakeAudio {
+        held: usize,
+        time: i64,
+    }
+
+    impl AudioEncoder for FakeAudio {
+        fn encode(&mut self, pcm: &[u8], time: i64) -> Result<Vec<Packet>, String> {
+            if self.held == 0 {
+                self.time = time;
+            }
+            self.held += pcm.len() / 4;
+            let mut out = Vec::new();
+            while self.held >= 1024 {
+                out.push(Packet {
+                    data: vec![0x21; 30],
+                    keyframe: true,
+                    time: self.time,
+                });
+                self.held -= 1024;
+                self.time += AAC_FRAME;
+            }
+            Ok(out)
+        }
+        fn drain(&mut self) -> Result<Vec<Packet>, String> {
+            self.held = 0;
+            Ok(Vec::new())
+        }
+    }
+
+    struct NoConvert;
+    impl Convert for NoConvert {
+        fn convert(&mut self, _: &ID3D11Texture2D, _: (u32, u32), _: usize) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct Fakes {
+        audio_built: AtomicUsize,
+    }
+
+    impl Factory for Fakes {
+        fn pipeline(&self, _: (u32, u32)) -> Result<(Box<dyn Convert>, StartVideo), String> {
+            let start: StartVideo = Box::new(|p, bitrate| {
+                Ok(Box::new(FakeVideo {
+                    n: 0,
+                    gop: p.fps as u64,
+                    tag: (bitrate / 1_000_000) as u8,
+                }) as Box<dyn VideoEncoder>)
+            });
+            Ok((Box::new(NoConvert), start))
+        }
+        fn audio(&self) -> Result<Box<dyn AudioEncoder>, String> {
+            self.audio_built.fetch_add(1, Ordering::AcqRel);
+            Ok(Box::new(FakeAudio { held: 0, time: 0 }))
+        }
+    }
+
+    /// A recorder on fakes, with a clock the test moves.
+    struct Rig {
+        rec: Arc<Recorder>,
+        clock: Arc<AtomicI64>,
+        saved: Receiver<Outcome>,
+        dir: PathBuf,
+        factory: Arc<Fakes>,
+        taken: Arc<Mutex<Vec<usize>>>,
+    }
+
+    const T0: i64 = 1_000_000 * TICKS;
+    const FRAME: i64 = TICKS / 30;
+
+    impl Rig {
+        fn new(name: &str, clip_secs: u32) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("clipper-rec-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let clock = Arc::new(AtomicI64::new(T0));
+            let c = clock.clone();
+            let (tx, saved) = mpsc::channel();
+            let factory = Arc::new(Fakes {
+                audio_built: AtomicUsize::new(0),
+            });
+            let rec = Recorder::new(
+                factory.clone(),
+                dir.join("buffer"),
+                Params {
+                    clip_secs,
+                    fps: 30,
+                    quality: Quality::Medium,
+                    bitrate_kbps: 8_000,
+                },
+                Arc::new(move || c.load(Ordering::Acquire)),
+                move |o| {
+                    let _ = tx.send(o);
+                },
+            );
+            rec.run(Some((1280, 720)));
+            Rig {
+                rec,
+                clock,
+                saved,
+                dir,
+                factory,
+                taken: Arc::default(),
+            }
+        }
+
+        fn now(&self) -> i64 {
+            self.clock.load(Ordering::Acquire)
+        }
+
+        /// Moves the clock to `to`, with a frame every 1/30 s when `moving`, and the audio pump
+        /// every 20 ms. Waits for the encoder thread to keep up, as a real one would.
+        fn play(&self, to: i64, moving: bool) {
+            let mut t = self.now();
+            while t < to {
+                if moving {
+                    self.rec.frame(t, (1280, 720), |_, _| Ok(()));
+                    self.settle();
+                }
+                // Frames on the exact 30 fps grid, as a capture clock gives them.
+                let mut k = (t - T0) * 30 / TICKS;
+                while T0 + k * TICKS / 30 <= t {
+                    k += 1;
+                }
+                let next = (T0 + k * TICKS / 30).min(to);
+                let mut a = t;
+                while a + TICKS / 50 <= next {
+                    a += TICKS / 50;
+                    self.clock.store(a, Ordering::Release);
+                    let taken = self.taken.clone();
+                    self.rec.pump(a, |n| {
+                        taken.lock().unwrap().push(n);
+                        vec![0; n * 4]
+                    });
+                }
+                t = next;
+                self.clock.store(t, Ordering::Release);
+            }
+        }
+
+        fn settle(&self) {
+            let started = Instant::now();
+            while let Some(busy) = self
+                .rec
+                .video
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|v| v.busy.clone())
+                && busy.load(Ordering::Acquire) > 0
+                && started.elapsed() < Duration::from_secs(2)
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn save(&self, name: &str) -> (Vec<u8>, i64) {
+            self.rec.save(self.now(), self.dir.join(name));
+            self.saved_clip()
+        }
+
+        fn saved_clip(&self) -> (Vec<u8>, i64) {
+            let (path, _, length) = self.saved_clip_result().unwrap();
+            (fs::read(path).unwrap(), length)
+        }
+
+        fn saved_clip_result(&self) -> Outcome {
+            // The saver waits for the clock to pass the keypress by SETTLE.
+            let end = self.now();
+            self.clock.store(end + SETTLE + 1, Ordering::Release);
+            let r = self.saved.recv_timeout(Duration::from_secs(10)).unwrap();
+            self.clock.store(end, Ordering::Release);
+            r
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.rec.close(Duration::from_secs(5));
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn video_seconds(file: &[u8]) -> f64 {
+        let v = &tracks(file)[0];
+        let (shown, _) = v.edits[v.edits.len() - 1];
+        shown as f64 / 1000.0
+    }
+
+    #[test]
+    fn a_save_uses_the_clip_length_and_end_of_the_keypress() {
+        let rig = Rig::new("bounds", 10);
+        rig.play(T0 + 20 * TICKS, true);
+        let end = rig.now();
+        rig.rec.save(end, rig.dir.join("a.mp4"));
+        // A longer clip setting and more frames right after the keypress change nothing.
+        rig.rec.set_params(Params {
+            clip_secs: 60,
+            fps: 30,
+            quality: Quality::Medium,
+            bitrate_kbps: 8_000,
+        });
+        rig.play(end + 2 * TICKS, true);
+        let (file, length) = rig.saved_clip();
+        assert_eq!(length, 10 * TICKS);
+        assert!((video_seconds(&file) - 10.0).abs() < 0.01);
+        let v = &tracks(&file)[0];
+        // From the keyframe at 10 s to the last frame before the keypress: 300 frames.
+        assert_eq!(v.durations.len(), 300);
+        let a = &tracks(&file)[1];
+        assert!(a.durations.iter().all(|&d| d == 1024));
+        let audio_secs = a.durations.len() as f64 * 1024.0 / 48_000.0;
+        assert!((audio_secs - 10.0).abs() < 0.05, "{audio_secs}");
+    }
+
+    #[test]
+    fn a_still_screen_still_gives_a_full_clip() {
+        let rig = Rig::new("still", 30);
+        // One frame, then nothing moves for 100 s while the sound goes on.
+        rig.play(T0 + FRAME, true);
+        rig.play(T0 + 100 * TICKS, false);
+        let (file, length) = rig.save("still.mp4");
+        assert_eq!(length, 30 * TICKS);
+        assert!((video_seconds(&file) - 30.0).abs() < 0.01);
+        let t = tracks(&file);
+        assert_eq!(t[0].durations.len(), 1, "the one frame is held");
+        let audio_secs = t[1].durations.len() as f64 * 1024.0 / 48_000.0;
+        assert!((audio_secs - 30.0).abs() < 0.05, "{audio_secs}");
+    }
+
+    #[test]
+    fn new_encoding_settings_keep_the_newer_encoder_and_report_its_length() {
+        let rig = Rig::new("session", 30);
+        rig.play(T0 + 20 * TICKS, true);
+        rig.rec.set_params(Params {
+            clip_secs: 30,
+            fps: 30,
+            quality: Quality::Medium,
+            bitrate_kbps: 20_000,
+        });
+        rig.play(T0 + 25 * TICKS, true);
+        let (file, length) = rig.save("session.mp4");
+        // The new encoder's stream has another SPS: the clip is its 5 s, not a mix.
+        assert!((length - 5 * TICKS).abs() <= FRAME, "{length}");
+        let t = tracks(&file);
+        assert_eq!(find(&t[0].stsd[8..], &[b"avc1"]).len(), 1);
+        assert!(t[0].stsd.windows(5).any(|w| w == [0x67, 100, 0, 40, 20]));
+        // The same settings again join with what came before.
+        rig.rec.set_params(Params {
+            clip_secs: 30,
+            fps: 30,
+            quality: Quality::Medium,
+            bitrate_kbps: 20_000,
+        });
+        rig.rec.restart();
+        rig.play(T0 + 30 * TICKS, true);
+        let (_, length) = rig.save("joined.mp4");
+        assert!((length - 10 * TICKS).abs() <= FRAME, "{length}");
+    }
+
+    #[test]
+    fn a_long_gap_restarts_the_sound_without_filling_it() {
+        let rig = Rig::new("gap", 10);
+        rig.play(T0 + 5 * TICKS, true);
+        // The PC stalls for 8 hours without a sleep notice.
+        rig.clock.store(T0 + 8 * 3600 * TICKS, Ordering::Release);
+        rig.play(T0 + 8 * 3600 * TICKS + 10 * TICKS, true);
+        assert!(
+            rig.taken
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|&n| n <= RATE as usize),
+            "never more than a second of sound at once"
+        );
+        assert_eq!(rig.factory.audio_built.load(Ordering::Acquire), 2);
+        let (file, length) = rig.save("gap.mp4");
+        assert_eq!(length, 10 * TICKS);
+        let a = &tracks(&file)[1];
+        let audio_secs = a.durations.len() as f64 * 1024.0 / 48_000.0;
+        assert!((audio_secs - 10.0).abs() < 0.05, "{audio_secs}");
+    }
+
+    #[test]
+    fn stopping_keeps_the_history_and_nothing_is_recorded_before_the_first_frame() {
+        let rig = Rig::new("stop", 10);
+        rig.rec.save(rig.now(), rig.dir.join("none.mp4"));
+        let first = rig.saved_clip_result();
+        assert_eq!(first.unwrap_err(), NOTHING_RECORDED);
+        rig.play(T0 + 5 * TICKS, true);
+        rig.rec.stop();
+        rig.rec.flush(Duration::from_secs(5));
+        // Frames after a stop are ignored.
+        rig.rec.frame(rig.now(), (1280, 720), |_, _| Ok(()));
+        assert!(rig.rec.video.lock().unwrap().is_none());
+        let (_, length) = rig.save("after.mp4");
+        assert_eq!(length, 5 * TICKS);
+    }
+}
+
+/// The real pipeline on this PC's GPUs, headless: a moving test picture through the converter
+/// and each encoder into the replay buffer, with a tone as sound, saved as a 5 s clip. Check
+/// the clips with ffprobe; they go to `CLIPPER_SMOKE_DIR` (default: %TEMP%\clipper-smoke).
+/// `cargo test --release smoke -- --ignored --nocapture`
+#[cfg(test)]
+mod smoke {
+    use super::*;
+    use crate::capture::bgra_texture;
+    use crate::encoder::Backend;
+    use windows::Win32::Graphics::Direct3D11::D3D11_BOX;
+    use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFStartup};
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+    /// Hardware with one encoder forced, failing instead of falling back.
+    struct Forced {
+        gpu: Arc<Gpu>,
+        backend: Backend,
+    }
+
+    impl Factory for Forced {
+        fn pipeline(&self, canvas: (u32, u32)) -> Result<(Box<dyn Convert>, StartVideo), String> {
+            let conv = Converter::new(self.gpu.clone(), canvas)?;
+            let (gpu, slots, backend) = (self.gpu.clone(), conv.slots(), self.backend);
+            let start: StartVideo = Box::new(move |p, bitrate| {
+                match encoder::video(&gpu, slots, backend, canvas, p.fps, bitrate)? {
+                    (enc, used) if used == backend => Ok(enc),
+                    (_, used) => Err(format!("{backend:?} fell back to {used:?}")),
+                }
+            });
+            Ok((Box::new(conv), start))
+        }
+        fn audio(&self) -> Result<Box<dyn AudioEncoder>, String> {
+            Ok(Box::new(encoder::Aac::new()?))
+        }
+    }
+
+    fn run(gpu: Arc<Gpu>, backend: Backend, out: PathBuf) -> Outcome {
+        let fps = if backend == Backend::MfSoftware {
+            30
+        } else {
+            60
+        };
+        let (tx, saved) = mpsc::channel();
+        let rec = Recorder::new(
+            Arc::new(Forced {
+                gpu: gpu.clone(),
+                backend,
+            }),
+            std::env::temp_dir().join(format!("clipper-smoke-ring-{}", std::process::id())),
+            Params {
+                clip_secs: 5,
+                fps,
+                quality: Quality::Medium,
+                bitrate_kbps: 0,
+            },
+            Arc::new(crate::now_ticks),
+            move |o| {
+                let _ = tx.send(o);
+            },
+        );
+        let (w, h) = (1920, 1080);
+        rec.run(Some((w, h)));
+        let src = bgra_texture(&gpu, w, h).unwrap();
+        let blank = bgra_texture(&gpu, w, h).unwrap();
+        let black = vec![0u8; (w * h * 4) as usize];
+        let white = vec![0xFFu8; 200 * 200 * 4];
+        unsafe {
+            gpu.ctx
+                .UpdateSubresource(&blank, 0, None, black.as_ptr() as _, w * 4, 0)
+        };
+
+        let done = Arc::new(AtomicBool::new(false));
+        let pump = {
+            let (rec, done) = (rec.clone(), done.clone());
+            thread::spawn(move || {
+                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                let mut n = 0usize;
+                while !done.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(20));
+                    rec.pump(crate::now_ticks(), |frames| {
+                        let pcm = (n..n + frames)
+                            .flat_map(|i| {
+                                let s = ((i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32)
+                                    .sin()
+                                    * 8000.0) as i16;
+                                [s.to_le_bytes(), s.to_le_bytes()].concat()
+                            })
+                            .collect();
+                        n += frames;
+                        pcm
+                    });
+                }
+            })
+        };
+        let started = Instant::now();
+        let mut frame = 0u32;
+        while started.elapsed() < Duration::from_secs(7) {
+            // The picture shrinks halfway, as a game changing its window size would: the video
+            // keeps its size and encoder.
+            let picture = if started.elapsed() < Duration::from_millis(3500) {
+                (w, h)
+            } else {
+                (1600, 900)
+            };
+            let x = (frame * 8) % (picture.0 - 200);
+            let y = (frame * 3) % (picture.1 - 200);
+            let square = D3D11_BOX {
+                left: x,
+                top: y,
+                front: 0,
+                right: x + 200,
+                bottom: y + 200,
+                back: 1,
+            };
+            unsafe {
+                gpu.ctx.CopyResource(&src, &blank);
+                gpu.ctx
+                    .UpdateSubresource(&src, 0, Some(&square), white.as_ptr() as _, 800, 0);
+            }
+            rec.on_frame(&src, crate::now_ticks(), picture);
+            frame += 1;
+            thread::sleep(Duration::from_millis(1000 / fps as u64));
+        }
+        rec.save(crate::now_ticks(), out);
+        let outcome = saved.recv_timeout(Duration::from_secs(20)).unwrap();
+        done.store(true, Ordering::Release);
+        pump.join().unwrap();
+        rec.close(Duration::from_secs(10));
+        outcome
+    }
+
+    #[test]
+    #[ignore]
+    fn smoke() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+        }
+        let dir = std::env::var_os("CLIPPER_SMOKE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("clipper-smoke"));
+        fs::create_dir_all(&dir).unwrap();
+        let mut failed = Vec::new();
+        for name in crate::capture::adapters() {
+            let gpu = Arc::new(Gpu::new(&name).unwrap());
+            let direct = match gpu.vendor {
+                0x10DE => Some(Backend::Nvenc),
+                0x1002 => Some(Backend::Amf),
+                _ => None,
+            };
+            let backends = direct
+                .into_iter()
+                .chain([Backend::MfHardware, Backend::MfSoftware]);
+            for backend in backends {
+                let vendor = match gpu.vendor {
+                    0x10DE => "nvidia",
+                    0x1002 => "amd",
+                    _ => "other",
+                };
+                let tag = format!("{vendor}-{backend:?}");
+                if std::env::var("CLIPPER_SMOKE_ONLY").is_ok_and(|only| !tag.contains(&only)) {
+                    continue;
+                }
+                let out = dir.join(format!("{tag}.mp4"));
+                let result = run(gpu.clone(), backend, out);
+                println!("{tag}: {result:?}");
+                if result.is_err() {
+                    failed.push(tag);
+                }
+            }
+        }
+        assert!(failed.is_empty(), "failed: {failed:?}");
     }
 }

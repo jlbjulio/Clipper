@@ -191,7 +191,7 @@ pub struct Config {
     pub update_check: bool,
 }
 
-pub const CLIP_LENGTHS: [u32; 5] = [15, 30, 60, 90, 120];
+pub const CLIP_LENGTHS: [u32; 6] = [15, 30, 60, 120, 300, 600];
 pub const FRAME_RATES: [u32; 2] = [30, 60];
 /// Accepted custom bitrates in kbps.
 pub const BITRATES: std::ops::RangeInclusive<u32> = 1_000..=100_000;

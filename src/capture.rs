@@ -21,7 +21,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
     ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
     IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6,
@@ -366,24 +368,55 @@ fn min_interval_us(fps: u32) -> u64 {
     500_000 / fps.max(1) as u64
 }
 
-/// A BGRA texture an encoder reads from; captured pictures are copied into it.
+/// A BGRA texture pictures are copied into.
 pub fn bgra_texture(
     gpu: &Gpu,
     width: u32,
     height: u32,
+) -> std::result::Result<ID3D11Texture2D, String> {
+    texture(
+        gpu,
+        width,
+        height,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0,
+    )
+}
+
+/// An NV12 texture: what the video processor writes and the encoders read.
+pub fn nv12_texture(
+    gpu: &Gpu,
+    width: u32,
+    height: u32,
+) -> std::result::Result<ID3D11Texture2D, String> {
+    texture(
+        gpu,
+        width,
+        height,
+        DXGI_FORMAT_NV12,
+        D3D11_BIND_RENDER_TARGET.0,
+    )
+}
+
+fn texture(
+    gpu: &Gpu,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    bind: i32,
 ) -> std::result::Result<ID3D11Texture2D, String> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
         },
         Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        BindFlags: bind as u32,
         CPUAccessFlags: 0,
         MiscFlags: 0,
     };

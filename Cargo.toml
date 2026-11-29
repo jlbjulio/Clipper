@@ -11,7 +11,6 @@ repository = "https://github.com/jlbjulio/Clipper"
 cpal = "0.18.2"
 egui = "0.34"
 egui_software_backend = "0.0.3"
-moq-nvenc = "0.1.2"
 windows = { version = "0.62.2", features = [
     "Foundation",
     "Graphics",
@@ -29,6 +28,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
     "Win32_System_Variant",
     "Win32_System_LibraryLoader",
     "Win32_System_WinRT",
