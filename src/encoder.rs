@@ -8,7 +8,7 @@ use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::VARIANT_BOOL;
+use windows::Win32::Foundation::{E_FAIL, VARIANT_BOOL};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
@@ -19,7 +19,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTask
 use windows::Win32::System::Variant::{
     VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4,
 };
-use windows::core::{GUID, Interface};
+use windows::core::{GUID, HRESULT, Interface};
 
 use crate::amf::AmfEnc;
 use crate::audio::RATE;
@@ -84,28 +84,66 @@ pub struct Caps {
     pub mf: [bool; 3],
 }
 
+/// Per-device encoder capability cache: definite results stay cached for the device's lifetime,
+/// while an inconclusive NVENC probe (e.g. sessions busy) is retried on the next encoder start.
+#[derive(Default)]
+pub(crate) struct CapsCache {
+    direct: Option<[bool; 3]>,
+    mf: Option<[bool; 3]>,
+    logged: Option<Caps>,
+}
+
+impl CapsCache {
+    fn resolve(
+        &mut self,
+        probe_direct: impl FnOnce() -> crate::nvenc::Probe,
+        probe_mf: impl FnOnce() -> [bool; 3],
+    ) -> (Caps, bool) {
+        let mf = *self.mf.get_or_insert_with(probe_mf);
+        let direct = match self.direct {
+            Some(bits) => bits,
+            None => match probe_direct() {
+                crate::nvenc::Probe::Known(bits) => {
+                    self.direct = Some(bits);
+                    bits
+                }
+                crate::nvenc::Probe::Retry => [false; 3],
+            },
+        };
+        let caps = Caps { direct, mf };
+        let changed = self.logged != Some(caps);
+        self.logged = Some(caps);
+        (caps, changed)
+    }
+
+    fn complete(&self) -> bool {
+        self.direct.is_some()
+    }
+}
+
 fn index(codec: Codec) -> usize {
     Codec::ALL.iter().position(|&c| c == codec).unwrap()
 }
 
-/// What `gpu` can encode, probed once per device.
+/// What `gpu` can encode. Definite results are cached per device; an inconclusive NVENC probe
+/// is retried on the next call.
 pub fn caps(gpu: &Gpu) -> Caps {
-    *gpu.caps.get_or_init(|| {
-        if gpu.software {
-            return Caps::default();
-        }
-        let direct = match gpu.vendor {
+    if gpu.software {
+        return Caps::default();
+    }
+    let mut cache = gpu.caps.lock().unwrap();
+    let (caps, changed) = cache.resolve(
+        || match gpu.vendor {
             NVIDIA => crate::nvenc::codecs(gpu),
-            AMD => crate::amf::codecs(gpu),
-            _ => None,
-        };
-        let caps = Caps {
-            direct: direct.unwrap_or_default(),
-            mf: Codec::ALL.map(|c| find_encoder(gpu, c, true).is_ok()),
-        };
+            AMD => crate::nvenc::Probe::Known(crate::amf::codecs(gpu).unwrap_or_default()),
+            _ => crate::nvenc::Probe::Known([false; 3]),
+        },
+        || Codec::ALL.map(|c| find_encoder(gpu, c, true).is_ok()),
+    );
+    if changed {
         log(&format!("{} encodes {caps:?} (H.264, HEVC, AV1)", gpu.name));
-        caps
-    })
+    }
+    caps
 }
 
 /// The encoders to try on a GPU, best first: the wanted format on the vendor's API, then on
@@ -191,7 +229,8 @@ fn failed(gpu: &Gpu, choice: Choice) {
 pub fn choose(gpu: &Gpu, wanted: Codec) -> Choice {
     static NOTED: Mutex<Vec<(String, Codec)>> = Mutex::new(Vec::new());
     let list = candidates(gpu.software, gpu.vendor, &caps(gpu), wanted);
-    if !list.iter().any(|&(_, c)| c == wanted) {
+    let known = gpu.software || gpu.caps.lock().unwrap().complete();
+    if known && !list.iter().any(|&(_, c)| c == wanted) {
         let mut noted = NOTED.lock().unwrap();
         if !noted
             .iter()
@@ -762,14 +801,16 @@ impl Mft {
                 Err(e) => return Err(e),
             };
             let kind = MF_EVENT_TYPE(unsafe { event.GetType()? } as i32);
-            if kind == METransformNeedInput {
-                self.wanted += 1;
-            } else if kind == METransformHaveOutput {
-                if let Some(p) = self.output()? {
-                    self.ready.push_back(p);
+            let status = unsafe { event.GetStatus()? };
+            match classify_event(kind, status)? {
+                MfEvent::NeedInput => self.wanted += 1,
+                MfEvent::HaveOutput => {
+                    if let Some(p) = self.output()? {
+                        self.ready.push_back(p);
+                    }
                 }
-            } else if kind == METransformDrainComplete {
-                drained = true;
+                MfEvent::DrainComplete => drained = true,
+                MfEvent::Other => {}
             }
         }
     }
@@ -996,6 +1037,32 @@ impl AudioEncoder for Aac {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MfEvent {
+    NeedInput,
+    HaveOutput,
+    DrainComplete,
+    Other,
+}
+
+fn classify_event(kind: MF_EVENT_TYPE, status: HRESULT) -> windows::core::Result<MfEvent> {
+    if status.is_err() {
+        return Err(windows::core::Error::from_hresult(status));
+    }
+    if kind == MEError {
+        return Err(windows::core::Error::from_hresult(E_FAIL));
+    }
+    if kind == METransformNeedInput {
+        Ok(MfEvent::NeedInput)
+    } else if kind == METransformHaveOutput {
+        Ok(MfEvent::HaveOutput)
+    } else if kind == METransformDrainComplete {
+        Ok(MfEvent::DrainComplete)
+    } else {
+        Ok(MfEvent::Other)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1127,5 +1194,106 @@ mod tests {
                 w[1].time - w[0].time
             );
         }
+    }
+
+    #[test]
+    fn async_me_error_and_failed_status_are_encoder_failures() {
+        use windows::Win32::Foundation::{E_UNEXPECTED, S_OK};
+        assert_eq!(
+            classify_event(METransformNeedInput, S_OK).unwrap(),
+            MfEvent::NeedInput
+        );
+        assert_eq!(
+            classify_event(METransformHaveOutput, S_OK).unwrap(),
+            MfEvent::HaveOutput
+        );
+        assert_eq!(
+            classify_event(METransformDrainComplete, S_OK).unwrap(),
+            MfEvent::DrainComplete
+        );
+        // MEError with a failing status surfaces that HRESULT; even with S_OK it still fails.
+        let err = classify_event(MEError, E_UNEXPECTED).unwrap_err();
+        assert_eq!(err.code(), E_UNEXPECTED);
+        let err = classify_event(MEError, S_OK).unwrap_err();
+        assert_eq!(err.code(), E_FAIL);
+        // Any event carrying a failing status also fails the encoder.
+        let err = classify_event(METransformHaveOutput, E_UNEXPECTED).unwrap_err();
+        assert_eq!(err.code(), E_UNEXPECTED);
+    }
+
+    #[test]
+    fn caps_cache_retries_inconclusive_nvenc_probe_and_caches_definite_results() {
+        use crate::nvenc::Probe;
+        let mut cache = CapsCache::default();
+        let (mut direct_calls, mut mf_calls) = (0, 0);
+
+        // First probe: sessions busy -> Retry; MF probed once and cached.
+        let (caps, changed) = cache.resolve(
+            || {
+                direct_calls += 1;
+                Probe::Retry
+            },
+            || {
+                mf_calls += 1;
+                [true, false, false]
+            },
+        );
+        assert!(changed);
+        assert!(!cache.complete());
+        assert_eq!(caps.direct, [false; 3]);
+        assert_eq!(caps.mf, [true, false, false]);
+        assert_eq!((direct_calls, mf_calls), (1, 1));
+
+        // Next restart: NVENC is free -> Known, cached from now on; MF not re-probed.
+        let (caps, changed) = cache.resolve(
+            || {
+                direct_calls += 1;
+                Probe::Known([true, true, false])
+            },
+            || {
+                mf_calls += 1;
+                [false; 3]
+            },
+        );
+        assert!(changed);
+        assert!(cache.complete());
+        assert_eq!(caps.direct, [true, true, false]);
+        assert_eq!(caps.mf, [true, false, false]);
+        assert_eq!((direct_calls, mf_calls), (2, 1));
+
+        // Subsequent calls reuse the cached definite result without re-probing.
+        let (caps, changed) = cache.resolve(
+            || {
+                direct_calls += 1;
+                Probe::Retry
+            },
+            || {
+                mf_calls += 1;
+                [false; 3]
+            },
+        );
+        assert!(!changed);
+        assert_eq!(caps.direct, [true, true, false]);
+        assert_eq!((direct_calls, mf_calls), (2, 1));
+
+        // Definite "no support" is cached on the first call and not re-probed.
+        let mut none = CapsCache::default();
+        let mut calls = 0;
+        let _ = none.resolve(
+            || {
+                calls += 1;
+                Probe::Known([false; 3])
+            },
+            || [false; 3],
+        );
+        assert!(none.complete());
+        let _ = none.resolve(
+            || {
+                calls += 1;
+                Probe::Known([true; 3])
+            },
+            || [false; 3],
+        );
+        assert_eq!(calls, 1);
     }
 }

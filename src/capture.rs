@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use windows::Foundation::TypedEventHandler;
@@ -57,8 +56,8 @@ pub struct Gpu {
     pub vendor: u32,
     /// Windows' software rasterizer (no usable GPU): frames have to be encoded on the CPU.
     pub software: bool,
-    /// What its encoders can do, probed on first use (see `encoder::caps`).
-    pub caps: OnceLock<crate::encoder::Caps>,
+    /// What its encoders can do, probed lazily and retried if NVENC was busy (see `encoder::caps`).
+    pub(crate) caps: Mutex<crate::encoder::CapsCache>,
     pub(crate) encoder_failures: Mutex<crate::encoder::Failures>,
     lost: AtomicBool,
 }
@@ -191,7 +190,7 @@ impl Gpu {
                 name,
                 vendor,
                 software,
-                caps: OnceLock::new(),
+                caps: Mutex::default(),
                 encoder_failures: Mutex::default(),
                 lost: AtomicBool::new(false),
             })

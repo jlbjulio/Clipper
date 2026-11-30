@@ -16,7 +16,7 @@ It is a small replacement for the Xbox Game Bar's "record what happened": one 4 
 - **Works over full-screen games.** Clips and screenshots capture borderless and exclusive full-screen games, and a game that changes the screen resolution keeps its picture in the clip.
 - **A quiet confirmation.** A small card shows "Clip saved" in the corner for two seconds. The mouse goes straight through it and the game keeps focus.
 - **Game sound and your microphone**, in sync with the picture. Pick specific devices in settings, or leave them automatic to record every program's sound (Windows 11) and follow your default microphone.
-- **Only the game's sound if you want it.** Leave Discord and music out of your clips on Windows 11, or keep the game and your microphone on separate tracks for editing.
+- **Only the game's sound if you want it.** Leave Discord and music out of your game clips on Windows 11, or keep the game and your microphone on separate tracks for editing.
 - **Clips named after the game**, optionally in a folder per game.
 - **HDR screens look right.** Clips and screenshots of an HDR monitor keep their colours instead of coming out washed out.
 - **Follows you across monitors.** Screenshots and desktop recording use the screen that holds the focused window.
@@ -78,18 +78,16 @@ The video encoder is a separate part of the GPU from the one games draw with. At
 ## Requirements
 
 - Windows 10 version 2004 or later, or Windows 11.
-- Windows 11 gets the most out of it: clips without the yellow capture border, sound recorded from every program without depending on your speakers, and less work on high-refresh screens (Windows 11 24H2).
+- Windows 11 gets the most out of it: hides the yellow capture border where Windows allows it, records sound per program without depending on your speakers, and does less work on high-refresh screens.
 - Any GPU. Hardware encoding is tested on AMD (VCN) and NVIDIA (NVENC). Intel Quick Sync uses the same Windows encoder interface but has not been tested yet. Without a hardware encoder, Clipper records at 30 fps on the CPU and uses more memory.
 
 ## How it works
 
-- **Finding games:** the install folders of Steam (every library), Epic, Riot, GOG, Ubisoft, EA and the Xbox app, read again every minute, plus the list of games Windows keeps for the Game Bar. A program that fills its whole monitor while in front also counts. Launchers, browsers and chat apps never do. Nothing is injected into the game.
-- **Capture:** Windows.Graphics.Capture of the game's window (or a monitor for desktop recording) on a Direct3D 11 device, so frames stay on the GPU.
-- **Encoding:** the GPU converts each frame to NV12 at the clip's size (on the CPU when using the software fallback), then encodes H.264, HEVC or AV1 via NVENC on NVIDIA, AMF on AMD, or Media Foundation otherwise. One encoder runs for the whole session, so switching windows or changing resolution keeps one continuous recording. Variable bitrate, a keyframe every second, low-latency mode. Audio is AAC.
-- **Audio:** WASAPI loopback and microphone capture through [cpal](https://github.com/RustAudio/cpal), resampled to 48 kHz and mixed on the same clock as the video frames.
-- **Replay buffer:** one circular file on disk, overwritten in a loop; memory holds only a compact packet index (~40 bytes per packet), not the encoded video.
-- **Saving:** a small built-in MP4 writer (`src/mp4.rs`) copies the clip out of the buffer without re-encoding. An edit list starts the clip at the requested second (or after the latest pause or format change), and a still screen keeps its keyframe for a full-length clip.
-- **Settings window:** [egui](https://github.com/emilk/egui) drawn on the CPU, started as `clipper.exe --settings`, so no graphics driver is loaded for it.
+- **Finding games:** Detects games from Steam, Epic, Riot, GOG, Ubisoft, EA, the Xbox app, Windows' Game Bar list and full-screen apps, while ignoring launchers, browsers and chat apps. Nothing is injected into the game.
+- **Capture and encoding:** Records the game's own window (or your monitor for desktop recording) and encodes H.264, HEVC or AV1 with AAC sound on your GPU, falling back to CPU encoding when needed. Switching windows or changing resolution keeps recording continuously.
+- **Audio:** Captures game or system sound and your microphone in sync with the video, without drift over long sessions.
+- **Replay buffer:** Keeps the rolling buffer in a fixed-size temporary file on disk instead of RAM, so memory use stays low even for 10-minute clips.
+- **Saving:** Copies the clip straight into an MP4 without re-encoding, cut to the requested length even on a still screen.
 
 ## Build
 

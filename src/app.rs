@@ -384,12 +384,6 @@ impl App {
                 Target::Window(_) => log(&format!("recording the game: {game}")),
             }
         }
-        // Saves keep the last thing recorded in their names while nothing is.
-        match target {
-            Target::Window(_) => self.named = crate::file_safe(&game),
-            Target::Monitor(_) => self.named = "Desktop".to_string(),
-            Target::Idle => {}
-        }
         let pid = match target {
             Target::Window(h) => {
                 let mut pid = 0;
@@ -466,6 +460,9 @@ impl App {
         match started {
             Ok(s) => {
                 self.session = Some(s);
+                // Only update the clip name once the new capture actually opened, so a failed
+                // capture never renames clips from what was recorded before.
+                update_clip_name(&mut self.named, self.target, &self.game, true);
                 self.retry = 0;
             }
             Err(e) => {
@@ -481,27 +478,16 @@ impl App {
     /// goes to the keyboard hook instead. Ids follow the HK_* constants.
     fn register_keys(&mut self) {
         let keys = [self.cfg.clip_key, self.cfg.shot_key, self.cfg.pause_key];
-        let mut hooked = [Hotkey::NONE; 3];
-        for (i, key) in keys.into_iter().enumerate() {
-            let id = i as i32 + 1;
-            unsafe { UnregisterHotKey(self.tray.hwnd, id) };
-            // A shortcut set twice in config.ini stays with the first action; the hook must not
-            // take it for the second.
-            if keys[..i].contains(&key) {
-                continue;
-            }
-            let registered = self.keys_on
-                && key.is_set()
-                && unsafe { RegisterHotKey(self.tray.hwnd, id, key.mods | MOD_NOREPEAT, key.vk) }
-                    != 0;
-            if self.keys_on && key.is_set() && !registered {
-                log(&format!(
-                    "{} is reserved by another app; using the keyboard hook",
-                    key.label()
-                ));
-                hooked[i] = key;
-            }
-        }
+        let hooked = register_hotkeys(
+            keys,
+            self.keys_on,
+            |id| unsafe {
+                UnregisterHotKey(self.tray.hwnd, id);
+            },
+            |id, key| unsafe {
+                RegisterHotKey(self.tray.hwnd, id, key.mods | MOD_NOREPEAT, key.vk) != 0
+            },
+        );
         hotkeys::set(hooked, self.keys_on);
     }
 
@@ -1084,5 +1070,116 @@ pub fn run() {
             // Dropping the app removes the tray icon.
             break;
         }
+    }
+}
+
+/// Updates the name used for saved clips and screenshots only once a new capture has started;
+/// while idle or when a capture fails to open, saves keep the previous recording's name.
+fn update_clip_name(named: &mut String, target: Target, game: &str, started: bool) {
+    if !started {
+        return;
+    }
+    match target {
+        Target::Window(_) => *named = crate::file_safe(game),
+        Target::Monitor(_) => *named = "Desktop".to_string(),
+        Target::Idle => {}
+    }
+}
+
+/// Unregisters every hotkey id before registering any so swapping two shortcuts does not make
+/// the first collide with the second's old registration.
+fn register_hotkeys(
+    keys: [Hotkey; 3],
+    keys_on: bool,
+    mut unregister: impl FnMut(i32),
+    mut register: impl FnMut(i32, Hotkey) -> bool,
+) -> [Hotkey; 3] {
+    for i in 0..keys.len() {
+        unregister(i as i32 + 1);
+    }
+    let mut hooked = [Hotkey::NONE; 3];
+    for (i, key) in keys.into_iter().enumerate() {
+        let id = i as i32 + 1;
+        // A shortcut set twice in config.ini stays with the first action; the hook must not
+        // take it for the second.
+        if keys[..i].contains(&key) {
+            continue;
+        }
+        let registered = keys_on && key.is_set() && register(id, key);
+        if keys_on && key.is_set() && !registered {
+            log(&format!(
+                "{} is reserved by another app; using the keyboard hook",
+                key.label()
+            ));
+            hooked[i] = key;
+        }
+    }
+    hooked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    #[test]
+    fn swapping_shortcuts_does_not_fall_back_to_hook() {
+        let k1 = Hotkey {
+            mods: 1,
+            vk: b'G' as u32,
+        };
+        let k2 = Hotkey { mods: 1, vk: 0x70 };
+        let k3 = Hotkey { mods: 1, vk: 0x78 };
+        let os_table: RefCell<HashMap<i32, Hotkey>> = RefCell::new(HashMap::new());
+        let apply = |keys: [Hotkey; 3]| {
+            register_hotkeys(
+                keys,
+                true,
+                |id| {
+                    os_table.borrow_mut().remove(&id);
+                },
+                |id, key| {
+                    let mut table = os_table.borrow_mut();
+                    if table.values().any(|&existing| existing == key) {
+                        false
+                    } else {
+                        table.insert(id, key);
+                        true
+                    }
+                },
+            )
+        };
+
+        // Initial registration succeeds for all three.
+        assert_eq!(apply([k1, k2, k3]), [Hotkey::NONE; 3]);
+
+        // Swapping k1 and k2 must unregister both before re-registering so k2 does not collide
+        // with its previous registration under id 2.
+        assert_eq!(apply([k2, k1, k3]), [Hotkey::NONE; 3]);
+        let table = os_table.borrow();
+        assert_eq!(table.get(&1), Some(&k2));
+        assert_eq!(table.get(&2), Some(&k1));
+        assert_eq!(table.get(&3), Some(&k3));
+    }
+
+    #[test]
+    fn clip_name_updates_only_when_capture_starts() {
+        let mut named = "Desktop".to_string();
+        // Capture of GameA fails to open: name stays "Desktop".
+        update_clip_name(&mut named, Target::Window(1), "GameA", false);
+        assert_eq!(named, "Desktop");
+        // Capture of GameA succeeds: name updates.
+        update_clip_name(&mut named, Target::Window(1), "GameA", true);
+        assert_eq!(named, "GameA");
+        // Idle keeps the last recorded name.
+        update_clip_name(&mut named, Target::Idle, "", true);
+        assert_eq!(named, "GameA");
+        // Failed switch to GameB keeps GameA.
+        update_clip_name(&mut named, Target::Window(2), "GameB", false);
+        assert_eq!(named, "GameA");
+        // Successful switch to Desktop updates to "Desktop".
+        update_clip_name(&mut named, Target::Monitor(1), "", true);
+        assert_eq!(named, "Desktop");
     }
 }

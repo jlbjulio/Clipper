@@ -68,6 +68,12 @@ pub struct Ring {
     gaps: Vec<i64>,
     /// How much history the index keeps, in ticks.
     keep: i64,
+    /// Position of the newest video keyframe in `index`, so audio appends check it in O(1).
+    newest_key: Option<usize>,
+    /// Oldest pending save's `from`; `trim` never drops history needed by a queued clip.
+    pin: Option<i64>,
+    /// Timestamp of the last trim, so audio appends trim periodically instead of every packet.
+    last_trim: i64,
 }
 
 impl Ring {
@@ -92,6 +98,9 @@ impl Ring {
             cuts: Vec::new(),
             gaps: Vec::new(),
             keep,
+            newest_key: None,
+            pin: None,
+            last_trim: i64::MIN,
         };
         ring.reserve(capacity)?;
         Ok(ring)
@@ -106,7 +115,18 @@ impl Ring {
     }
 
     pub fn set_keep(&mut self, keep: i64) {
+        if keep < self.keep {
+            self.last_trim = i64::MIN;
+        }
         self.keep = keep;
+    }
+
+    /// Pins the trim horizon so queued saves keep the keyframe before their `from`.
+    pub fn set_pin(&mut self, pin: Option<i64>) {
+        if pin != self.pin {
+            self.pin = pin;
+            self.last_trim = i64::MIN;
+        }
     }
 
     pub fn current_run(&self) -> u64 {
@@ -134,24 +154,80 @@ impl Ring {
         self.gaps.push(at);
     }
 
-    /// Resizes the file to `capacity` bytes. Growing keeps every packet. Shrinking loses those
-    /// that no longer fit, and the next write starts over at the beginning if the cursor is
-    /// past the new end. A disk too full for the size asked keeps the current one.
+    /// Resizes the file to `capacity` bytes. Growing keeps every packet. Shrinking compacts the
+    /// newest packets that still fit into `[0, capacity)` before truncating. A disk too full for
+    /// a larger size keeps the current one.
     pub fn reserve(&mut self, capacity: u64) -> io::Result<()> {
         if capacity == self.capacity {
             return Ok(());
         }
-        // Allocated up front, so a filling disk fails here rather than while recording.
-        // NTFS does not zero the new space: writing it in order costs nothing extra.
-        self.file.set_len(capacity)?;
-        if capacity < self.capacity && self.cursor > capacity {
-            self.lap += 1;
-            self.cursor = 0;
+        // Growing (or shrinking before the first wrap when everything already sits within
+        // `capacity`) needs no data movement. NTFS does not zero newly allocated space.
+        if capacity > self.capacity || (self.lap == 0 && self.cursor <= capacity) {
+            self.file.set_len(capacity)?;
+            self.capacity = capacity;
+            return Ok(());
         }
+        let mut bytes = 0u64;
+        let mut keep_from = self.index.len();
+        for (i, e) in self.index.iter().enumerate().rev() {
+            if bytes + e.len as u64 > capacity {
+                break;
+            }
+            bytes += e.len as u64;
+            keep_from = i;
+        }
+        let mut kept: VecDeque<Entry> = self.index.iter().skip(keep_from).copied().collect();
+        let new_lap = self.lap + 2;
+        let mut new_cursor = 0u64;
+        if let Some(newest_lap) = kept.back().map(|e| e.lap) {
+            let split = kept.partition_point(|e| e.lap < newest_lap);
+            let mut buf = Vec::new();
+            // Compact the newest lap to [0..H) first, then the older lap to [H..H+T). Every
+            // entry moves to an offset <= its old one (H <= cursor <= tail_start), so forward
+            // copies never overwrite unread packets and preserve FIFO wrap eviction.
+            let res: io::Result<()> = (|| {
+                let mut off = 0u64;
+                for e in kept.iter_mut().skip(split) {
+                    if e.off != off {
+                        read(&self.file, e, &mut buf)?;
+                        write_all_at(&self.file, off, &buf)?;
+                    }
+                    e.lap = new_lap;
+                    e.off = off;
+                    off += e.len as u64;
+                }
+                new_cursor = off;
+                for e in kept.iter_mut().take(split) {
+                    if e.off != off {
+                        read(&self.file, e, &mut buf)?;
+                        write_all_at(&self.file, off, &buf)?;
+                    }
+                    e.lap = new_lap - 1;
+                    e.off = off;
+                    off += e.len as u64;
+                }
+                Ok(())
+            })();
+            if let Err(e) = res {
+                self.lap = new_lap;
+                self.cursor = 0;
+                self.index.clear();
+                self.newest_key = None;
+                return Err(e);
+            }
+        }
+        self.lap = new_lap;
+        self.cursor = new_cursor;
+        self.index = kept;
+        self.recompute_newest_key();
+        self.file.set_len(capacity)?;
         self.capacity = capacity;
-        let (lap, cursor, cap) = (self.lap, self.cursor, self.capacity);
-        self.index.retain(|e| intact(e, lap, cursor, cap));
         Ok(())
+    }
+
+    fn recompute_newest_key(&mut self) {
+        self.newest_key = self.index.iter().rposition(|e| e.track == VIDEO && e.key);
     }
 
     /// A new encoder session producing packets described by `codec` in the current recording run.
@@ -214,6 +290,13 @@ impl Ring {
         self.write_entry(entry, data, &mut write)?;
         if entry.track == VIDEO && entry.key {
             self.trim(entry.pts);
+            self.last_trim = entry.pts;
+        } else if entry.track != VIDEO {
+            let step = (self.keep / 4).clamp(1, 10_000_000);
+            if entry.pts.saturating_sub(self.last_trim) >= step {
+                self.trim(entry.pts);
+                self.last_trim = entry.pts;
+            }
         }
         Ok(())
     }
@@ -234,6 +317,7 @@ impl Ring {
         while let Some(f) = self.index.front() {
             if evicted(f, lap, end) {
                 self.index.pop_front();
+                self.newest_key = self.newest_key.and_then(|k| k.checked_sub(1));
             } else {
                 break;
             }
@@ -246,6 +330,9 @@ impl Ring {
         entry.off = start;
         entry.len = len as u32;
         self.index.push_back(entry);
+        if entry.track == VIDEO && entry.key {
+            self.newest_key = Some(self.index.len() - 1);
+        }
         Ok(())
     }
 
@@ -261,7 +348,7 @@ impl Ring {
         } else {
             (self.lap, self.cursor + incoming)
         };
-        let Some(k) = self.index.iter().rposition(|e| e.track == VIDEO && e.key) else {
+        let Some(k) = self.newest_key else {
             return Ok(());
         };
         if !evicted(&self.index[k], next_lap, next_end) {
@@ -290,26 +377,39 @@ impl Ring {
                 .iter()
                 .any(|(r, _)| r.lap == e.lap && r.off == e.off)
         });
+        self.recompute_newest_key();
         for (e, buf) in rescued {
             self.write_entry(e, &buf, write)?;
         }
         Ok(())
     }
 
-    /// Forgets packets older than the last video keyframe at or before `now - keep`: a clip
-    /// never starts earlier, and that keyframe is what it decodes from.
+    /// Forgets packets older than the trim horizon: video keeps from the last keyframe at or
+    /// before `horizon` (keeping the newest GOP on a still screen), and audio keeps packets
+    /// overlapping `[horizon, ..)`.
     fn trim(&mut self, now: i64) {
-        let horizon = now - self.keep;
-        let Some(key) = self
+        let mut horizon = now - self.keep;
+        if let Some(pin) = self.pin {
+            horizon = horizon.min(pin);
+        }
+        let video_key = self
             .index
             .iter()
             .filter(|e| e.track == VIDEO && e.key && e.pts <= horizon)
             .map(|e| e.pts)
-            .max()
-        else {
+            .max();
+        let before = self.index.len();
+        self.index.retain(|e| {
+            if e.track == VIDEO {
+                video_key.is_none_or(|key| e.pts >= key)
+            } else {
+                e.pts + e.duration > horizon
+            }
+        });
+        if self.index.len() == before {
             return;
-        };
-        self.index.retain(|e| e.pts >= key);
+        }
+        self.recompute_newest_key();
         if self.codecs.len() > 16 {
             let live: Vec<u32> = self.index.iter().map(|e| e.session).collect();
             // Keep the newest sessions even before their first packet arrives so an active track
@@ -777,6 +877,123 @@ mod tests {
         assert_eq!(w.video.entries.len(), 3);
         assert_eq!(w.audio[0].entries.len(), 3);
         assert!(w.audio[0].entries.iter().all(|e| e.pts >= 36 * T));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn still_screen_trims_old_audio_while_keeping_newest_video_gop() {
+        // Large file so audio never wraps; keep is 10 s.
+        let (mut r, dir) = ring("c1-still-trim", 1 << 20, 10 * T);
+        let v = r.session(h264());
+        let a = r.session(aac());
+        let key_data = bytes(1, 64);
+        let delta_data = bytes(2, 32);
+        r.append(VIDEO, v, 0, T, true, &key_data).unwrap();
+        r.append(VIDEO, v, T, T, false, &delta_data).unwrap();
+        // 100 s of audio at 10 packets/s on a still screen.
+        for i in 0..1000i64 {
+            r.append(1, a, i * (T / 10), T / 10, true, &bytes(i as u32, 20))
+                .unwrap();
+        }
+        assert!(
+            r.index.len() < 150,
+            "index grew unbounded on still screen: {}",
+            r.index.len()
+        );
+        assert_eq!(
+            r.newest_key,
+            r.index.iter().rposition(|e| e.track == VIDEO && e.key)
+        );
+        let w = r.window(90 * T, 100 * T).unwrap();
+        assert_eq!(w.video.entries.len(), 2);
+        assert_eq!(content(&r, &w.video.entries[0]), key_data);
+        assert_eq!(content(&r, &w.video.entries[1]), delta_data);
+        assert_eq!(w.audio[0].entries.len(), 100);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn pin_protects_keyframe_before_queued_save_from_trim() {
+        let (mut r, dir) = ring("c2-pin", 1 << 20, 10 * T);
+        let v = r.session(h264());
+        let a = r.session(aac());
+        for i in 0..=20i64 {
+            r.append(VIDEO, v, i * T, T, i % 5 == 0, &bytes(i as u32, 20))
+                .unwrap();
+            r.append(1, a, i * T, T, true, &bytes(i as u32, 10))
+                .unwrap();
+        }
+        // Pin a queued save starting at 12 s (needs the keyframe at 10 s), then advance to 30 s.
+        r.set_pin(Some(12 * T));
+        for i in 21..=30i64 {
+            r.append(VIDEO, v, i * T, T, i % 5 == 0, &bytes(i as u32, 20))
+                .unwrap();
+            r.append(1, a, i * T, T, true, &bytes(i as u32, 10))
+                .unwrap();
+        }
+        let w = r.window(12 * T, 22 * T).unwrap();
+        assert_eq!(w.start, 12 * T);
+        assert_eq!(w.video.entries[0].pts, 10 * T);
+        assert_eq!(w.audio[0].entries.len(), 10);
+
+        // Once unpinned, trimming drops the old history.
+        r.set_pin(None);
+        r.append(VIDEO, v, 35 * T, T, true, &bytes(35, 20)).unwrap();
+        assert_eq!(r.index.front().unwrap().pts, 25 * T);
+        assert_eq!(
+            r.newest_key,
+            r.index.iter().rposition(|e| e.track == VIDEO && e.key)
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn shrinking_keeps_the_newest_packets_single_and_wrapped() {
+        // Single lap: 20 packets of 100 B in a 2000 B ring, then shrink to 500 B.
+        let (mut r, dir) = ring("x2-shrink-single", 2000, 1000 * T);
+        let s = r.session(h264());
+        for i in 0..20u32 {
+            r.append(VIDEO, s, i as i64 * T, T, true, &bytes(i, 100))
+                .unwrap();
+        }
+        r.reserve(500).unwrap();
+        let pts: Vec<i64> = r.index.iter().map(|e| e.pts / T).collect();
+        assert_eq!(pts, vec![15, 16, 17, 18, 19]);
+        for e in &r.index {
+            assert!(r.intact(e));
+            let tag = u32::from_le_bytes(content(&r, e)[..4].try_into().unwrap());
+            assert_eq!(tag as i64 * T, e.pts);
+        }
+        std::fs::remove_dir_all(dir).ok();
+
+        // Wrapped across two laps: 1000 B ring with 12 packets of 100 B (2..10 in lap 0,
+        // 10..12 in lap 1), then shrink to 500 B -> keeps 7, 8, 9, 10, 11.
+        let (mut r, dir) = ring("x2-shrink-wrap", 1000, 1000 * T);
+        let s = r.session(h264());
+        for i in 0..12u32 {
+            r.append(VIDEO, s, i as i64 * T, T, true, &bytes(i, 100))
+                .unwrap();
+        }
+        r.reserve(500).unwrap();
+        let pts: Vec<i64> = r.index.iter().map(|e| e.pts / T).collect();
+        assert_eq!(pts, vec![7, 8, 9, 10, 11]);
+        for e in &r.index {
+            assert!(r.intact(e));
+            let tag = u32::from_le_bytes(content(&r, e)[..4].try_into().unwrap());
+            assert_eq!(tag as i64 * T, e.pts);
+        }
+        // Further writes must evict the oldest kept packets (7, 8) first, keeping 9, 10, 11.
+        for i in 12..14u32 {
+            r.append(VIDEO, s, i as i64 * T, T, true, &bytes(i, 100))
+                .unwrap();
+        }
+        let pts: Vec<i64> = r.index.iter().map(|e| e.pts / T).collect();
+        assert_eq!(pts, vec![9, 10, 11, 12, 13]);
+        for e in &r.index {
+            assert!(r.intact(e));
+            let tag = u32::from_le_bytes(content(&r, e)[..4].try_into().unwrap());
+            assert_eq!(tag as i64 * T, e.pts);
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 }

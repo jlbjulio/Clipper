@@ -33,6 +33,21 @@ const fn ver(v: u32, high: bool) -> u32 {
 
 type Status = i32;
 const SUCCESS: Status = 0;
+const NO_ENCODE_DEVICE: Status = 1;
+const UNSUPPORTED_DEVICE: Status = 2;
+
+/// Outcome of probing a GPU's direct-API codec support.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// Definite support list (including all-false when no NVENC driver or hardware exists).
+    Known([bool; 3]),
+    /// Inconclusive right now (for example, another app holds all NVENC sessions); retry later.
+    Retry,
+}
+
+fn is_permanent_open_error(status: Status) -> bool {
+    matches!(status, NO_ENCODE_DEVICE | UNSUPPORTED_DEVICE)
+}
 
 const DEVICE_TYPE_DIRECTX: u32 = 0;
 const INPUT_RESOURCE_TYPE_DIRECTX: u32 = 0;
@@ -376,8 +391,12 @@ pub struct NvEnc {
 // recorder's encoder thread uses it.
 unsafe impl Send for NvEnc {}
 
-/// Opens an encode session on `gpu`'s device.
-fn open(api: &Functions, gpu: &Gpu) -> Result<Session> {
+enum OpenError {
+    Missing(&'static str),
+    Status(Status),
+}
+
+fn open_status(api: &Functions, gpu: &Gpu) -> std::result::Result<Session, OpenError> {
     let mut session = null_mut();
     unsafe {
         let mut open = zeroed::<OpenSessionParams>();
@@ -385,11 +404,11 @@ fn open(api: &Functions, gpu: &Gpu) -> Result<Session> {
         open.device_type = DEVICE_TYPE_DIRECTX;
         open.device = gpu.device.as_raw();
         open.api_version = API_VERSION;
-        let opened = check(
-            "open session",
-            call!(api, open_encode_session_ex)(&mut *open, &mut session),
-        );
-        if let Err(e) = opened {
+        let open_fn = api.open_encode_session_ex.ok_or(OpenError::Missing(
+            "NVENC driver lacks open_encode_session_ex",
+        ))?;
+        let status = open_fn(&mut *open, &mut session);
+        if status != SUCCESS {
             // The API requires destroying even a session that failed to open (for
             // example when another app holds all of GeForce's encoder sessions).
             if !session.is_null()
@@ -397,19 +416,43 @@ fn open(api: &Functions, gpu: &Gpu) -> Result<Session> {
             {
                 destroy(session);
             }
-            return Err(e);
+            return Err(OpenError::Status(status));
         }
     }
     Ok(session)
 }
 
-/// Which of H.264, HEVC and AV1 (in `Codec::ALL` order) `gpu`'s NVENC encodes, or `None`
-/// without NVENC.
-pub fn codecs(gpu: &Gpu) -> Option<[bool; 3]> {
-    let api = api()?;
-    let session = open(api, gpu)
-        .inspect_err(|e| crate::log(&format!("NVENC unavailable: {e}")))
-        .ok()?;
+/// Opens an encode session on `gpu`'s device.
+fn open(api: &Functions, gpu: &Gpu) -> Result<Session> {
+    open_status(api, gpu).map_err(|e| match e {
+        OpenError::Missing(msg) => msg.to_string(),
+        OpenError::Status(s) => format!("NVENC open session failed: status {s}"),
+    })
+}
+
+/// Which of H.264, HEVC and AV1 (in `Codec::ALL` order) `gpu`'s NVENC encodes, or `Probe::Retry`
+/// when opening a probe session failed transiently (for example, all sessions busy).
+pub fn codecs(gpu: &Gpu) -> Probe {
+    let Some(api) = api() else {
+        return Probe::Known([false; 3]);
+    };
+    let session = match open_status(api, gpu) {
+        Ok(s) => s,
+        Err(OpenError::Missing(msg)) => {
+            crate::log(&format!("NVENC unavailable: {msg}"));
+            return Probe::Known([false; 3]);
+        }
+        Err(OpenError::Status(status)) => {
+            crate::log(&format!(
+                "NVENC unavailable: NVENC open session failed: status {status}"
+            ));
+            return if is_permanent_open_error(status) {
+                Probe::Known([false; 3])
+            } else {
+                Probe::Retry
+            };
+        }
+    };
     // The driver fills the list only when asked for exactly as many as it counts: a larger
     // array comes back as zeros.
     let found = unsafe {
@@ -430,10 +473,13 @@ pub fn codecs(gpu: &Gpu) -> Option<[bool; 3]> {
         guids.truncate(count as usize);
         listed.then_some(guids)
     };
-    if found.is_none() {
-        crate::log("NVENC lists no formats");
+    match found {
+        Some(found) => Probe::Known(Codec::ALL.map(|c| found.contains(&codec_guid(c)))),
+        None => {
+            crate::log("NVENC lists no formats");
+            Probe::Retry
+        }
     }
-    found.map(|found| Codec::ALL.map(|c| found.contains(&codec_guid(c))))
 }
 
 impl NvEnc {
@@ -779,5 +825,16 @@ mod tests {
         assert_eq!(ver(8, true), 0xf108_000c);
         assert_eq!(ver(6, true), 0xf106_000c);
         assert_eq!(ver(2, false), 0x7102_000c);
+    }
+
+    #[test]
+    fn session_busy_open_errors_are_retryable() {
+        use super::{NO_ENCODE_DEVICE, UNSUPPORTED_DEVICE, is_permanent_open_error};
+        assert!(is_permanent_open_error(NO_ENCODE_DEVICE));
+        assert!(is_permanent_open_error(UNSUPPORTED_DEVICE));
+        // Out of memory (10), generic (20), incompatible client key / session limit (21).
+        assert!(!is_permanent_open_error(10));
+        assert!(!is_permanent_open_error(20));
+        assert!(!is_permanent_open_error(21));
     }
 }

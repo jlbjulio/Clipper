@@ -611,6 +611,111 @@ struct Opened {
     lost: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SystemChoice {
+    GameApps(u32),
+    AllApps,
+    Devices,
+    Silent,
+}
+
+/// Decides which system-audio source to open. In game-only mode, a game whose per-process
+/// capture is unavailable or keeps failing records no system sound instead of falling back to
+/// playback devices, so other programs (Discord, music) never enter the clip.
+struct SystemPolicy {
+    apps_ok: bool,
+    all_apps_failures: u32,
+    game_failures: u32,
+    last_game: u32,
+    logged: &'static str,
+}
+
+impl SystemPolicy {
+    fn new(apps_ok: bool) -> Self {
+        Self {
+            apps_ok,
+            all_apps_failures: 0,
+            game_failures: 0,
+            last_game: 0,
+            logged: "",
+        }
+    }
+
+    fn wants_routers(&self, game_only: bool, game: u32, chosen_empty: bool) -> bool {
+        chosen_empty && self.apps_ok && self.all_apps_failures < 3 && !(game_only && game != 0)
+    }
+
+    fn pick(
+        &mut self,
+        game_only: bool,
+        game: u32,
+        chosen_empty: bool,
+        other_router: bool,
+    ) -> (SystemChoice, Option<&'static str>) {
+        if game != self.last_game {
+            self.last_game = game;
+            self.game_failures = 0;
+            self.logged = "";
+        }
+        if !game_only {
+            self.game_failures = 0;
+            self.logged = "";
+            let choice =
+                if chosen_empty && self.apps_ok && self.all_apps_failures < 3 && !other_router {
+                    SystemChoice::AllApps
+                } else {
+                    SystemChoice::Devices
+                };
+            return (choice, None);
+        }
+        if game != 0 {
+            if !self.apps_ok {
+                let msg = "game sound only: it needs Windows 11; recording no system sound";
+                let once = (self.logged != msg).then_some(msg);
+                self.logged = msg;
+                return (SystemChoice::Silent, once);
+            }
+            if self.game_failures >= 3 {
+                let msg = "game sound only: per-program capture keeps failing; recording no system sound for this game";
+                let once = (self.logged != msg).then_some(msg);
+                self.logged = msg;
+                return (SystemChoice::Silent, once);
+            }
+            self.logged = "";
+            return (SystemChoice::GameApps(game), None);
+        }
+        let msg = "game sound only: no game is being recorded; recording all sound";
+        let once = (self.logged != msg).then_some(msg);
+        self.logged = msg;
+        let choice = if chosen_empty && self.apps_ok && self.all_apps_failures < 3 && !other_router
+        {
+            SystemChoice::AllApps
+        } else {
+            SystemChoice::Devices
+        };
+        (choice, once)
+    }
+
+    fn opened_apps(&mut self, include: bool) {
+        if include {
+            self.game_failures = 0;
+        } else {
+            self.all_apps_failures = 0;
+        }
+    }
+
+    fn failed_apps(&mut self, include: bool) -> Option<&'static str> {
+        if include {
+            self.game_failures = self.game_failures.saturating_add(1);
+            None
+        } else {
+            self.all_apps_failures = self.all_apps_failures.saturating_add(1);
+            (self.all_apps_failures == 3)
+                .then_some("per-program audio capture keeps failing; recording playback devices")
+        }
+    }
+}
+
 /// Keeps the capture streams open. Each source is opened, lost and closed on its own, so a
 /// microphone change never interrupts the system audio. A source that fails to open (Windows
 /// can refuse one for a moment while the default device changes) is retried every 10 s.
@@ -626,57 +731,45 @@ pub fn spawn(mixer: Mixer) {
         let mut retry: HashMap<String, Instant> = HashMap::new();
         let mut running = Routers::default();
         let mut checked: Option<Instant> = None;
-        // Per-program capture that keeps failing on a supported Windows (an audio policy, a
-        // driver that refuses it) gives way to the playback devices, so clips keep their sound.
-        let mut apps_failures = 0;
-        // Why the game's sound alone cannot be recorded now, logged when it changes.
-        let mut no_game_only = "";
+        let mut policy = SystemPolicy::new(apps_ok);
         loop {
             let mut wanted: Vec<Source> = Vec::new();
             let recording = mixer.recording.load(Ordering::Acquire);
             if recording && mixer.system.load(Ordering::Acquire) {
                 let chosen = mixer.output.lock().unwrap().clone();
                 let game = mixer.game.load(Ordering::Acquire);
-                let apps_work = apps_ok && apps_failures < 3;
-                if mixer.game_only.load(Ordering::Acquire) {
-                    let why = if !apps_ok {
-                        "it needs Windows 11"
-                    } else if !apps_work {
-                        "per-program capture keeps failing"
-                    } else if game == 0 {
-                        "no game is being recorded"
-                    } else {
-                        ""
-                    };
-                    if why != no_game_only && !why.is_empty() {
-                        log(&format!("game sound only: {why}; recording all sound"));
-                    }
-                    no_game_only = why;
-                }
-                let apps = chosen.is_empty() && apps_work;
+                let game_only = mixer.game_only.load(Ordering::Acquire);
                 // Programs start and quit rarely; a process snapshot every 10 s is plenty.
-                if apps && checked.is_none_or(|at| at.elapsed() >= RETRY) {
+                if policy.wants_routers(game_only, game, chosen.is_empty())
+                    && checked.is_none_or(|at| at.elapsed() >= RETRY)
+                {
                     running = routers();
                     checked = Some(Instant::now());
                 }
-                if mixer.game_only.load(Ordering::Acquire) && game != 0 && apps_work {
-                    wanted.push(Source::Apps {
-                        target: game,
+                let (choice, note) = policy.pick(game_only, game, chosen.is_empty(), running.other);
+                if let Some(msg) = note {
+                    log(msg);
+                }
+                match choice {
+                    SystemChoice::GameApps(pid) => wanted.push(Source::Apps {
+                        target: pid,
                         include: true,
-                    });
-                } else if apps && !running.other {
-                    // Clipper itself plays nothing, so with Sonar its engine is the one to leave out.
-                    let target = running.sonar.unwrap_or_else(std::process::id);
-                    wanted.push(Source::Apps {
-                        target,
-                        include: false,
-                    });
-                } else {
-                    wanted.extend(
+                    }),
+                    SystemChoice::AllApps => {
+                        // Clipper itself plays nothing, so with Sonar its engine is the one to
+                        // leave out.
+                        let target = running.sonar.unwrap_or_else(std::process::id);
+                        wanted.push(Source::Apps {
+                            target,
+                            include: false,
+                        });
+                    }
+                    SystemChoice::Devices => wanted.extend(
                         system_outputs(&host, &chosen)
                             .into_iter()
                             .map(|d| Source::Device(d, true)),
-                    );
+                    ),
+                    SystemChoice::Silent => {}
                 }
             }
             if recording && mixer.mic.load(Ordering::Acquire) {
@@ -697,8 +790,8 @@ pub fn spawn(mixer: Mixer) {
                 match source.open(Arc::clone(&feed), lost.clone()) {
                     Ok(handle) => {
                         log(&format!("audio {}", source.describe()));
-                        if matches!(source, Source::Apps { .. }) {
-                            apps_failures = 0;
+                        if let Source::Apps { include, .. } = source {
+                            policy.opened_apps(*include);
                         }
                         retry.remove(&id);
                         open.push(Opened {
@@ -714,13 +807,10 @@ pub fn spawn(mixer: Mixer) {
                         if !retry.contains_key(&id) {
                             log(&format!("audio open failed ({}): {e}", source.describe()));
                         }
-                        if matches!(source, Source::Apps { .. }) {
-                            apps_failures += 1;
-                            if apps_failures == 3 {
-                                log(
-                                    "per-program audio capture keeps failing; recording playback devices",
-                                );
-                            }
+                        if let Source::Apps { include, .. } = source
+                            && let Some(msg) = policy.failed_apps(*include)
+                        {
+                            log(msg);
                         }
                         retry.insert(id, Instant::now() + RETRY);
                     }
@@ -1449,5 +1539,67 @@ mod tests {
             len
         );
         assert!(len == 0 || (-(RATE as i64) / 50..RATE as i64 / 10).contains(&lag));
+    }
+
+    #[test]
+    fn game_only_never_falls_back_to_devices_and_retries_on_new_game() {
+        let mut p = SystemPolicy::new(true);
+        // Three per-process open failures for game 100 silence system audio instead of falling
+        // back to playback devices or all-program capture.
+        for _ in 0..3 {
+            assert_eq!(
+                p.pick(true, 100, true, false),
+                (SystemChoice::GameApps(100), None)
+            );
+            assert_eq!(p.failed_apps(true), None);
+        }
+        let (choice, msg) = p.pick(true, 100, true, false);
+        assert_eq!(choice, SystemChoice::Silent);
+        assert!(msg.is_some(), "should log once when silencing a game");
+        assert_eq!(
+            p.pick(true, 100, true, false),
+            (SystemChoice::Silent, None),
+            "subsequent ticks stay silent without repeating the log"
+        );
+
+        // Switching to another game resets the failure counter and retries per-process capture.
+        assert_eq!(
+            p.pick(true, 200, true, false),
+            (SystemChoice::GameApps(200), None)
+        );
+        p.opened_apps(true);
+        assert_eq!(
+            p.pick(true, 200, true, false),
+            (SystemChoice::GameApps(200), None)
+        );
+
+        // On Windows 10 (no per-process capture), game-only also records no system sound rather
+        // than leaking other apps into a game clip.
+        let mut win10 = SystemPolicy::new(false);
+        let (choice, msg) = win10.pick(true, 100, true, false);
+        assert_eq!(choice, SystemChoice::Silent);
+        assert!(msg.is_some());
+        assert_eq!(
+            win10.pick(true, 100, true, false),
+            (SystemChoice::Silent, None)
+        );
+
+        // All-apps failures fall back to devices in normal mode without poisoning game-only.
+        let mut normal = SystemPolicy::new(true);
+        for i in 0..3 {
+            assert_eq!(
+                normal.pick(false, 100, true, false),
+                (SystemChoice::AllApps, None)
+            );
+            assert_eq!(normal.failed_apps(false).is_some(), i == 2);
+        }
+        assert_eq!(
+            normal.pick(false, 100, true, false),
+            (SystemChoice::Devices, None)
+        );
+        assert_eq!(
+            normal.pick(true, 100, true, false),
+            (SystemChoice::GameApps(100), None)
+        );
     }
 }
