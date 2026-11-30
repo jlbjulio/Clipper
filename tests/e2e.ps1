@@ -67,7 +67,9 @@ function Probe($file) { ffprobe -v error -show_entries "format=duration,bit_rate
 Get-Process clipper -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
 $p = Start-Process $Exe -PassThru
 try {
-    Start-Sleep 4
+    # A newly built exe can take several seconds on its first start while Windows scans it.
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Status) -notmatch 'state=recording' -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
     Check "tray is running" ((Status) -match 'state=recording') (Status)
 
     # 1. Static screen with a tone: the clip must still be full length with audio.

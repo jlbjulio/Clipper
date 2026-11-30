@@ -50,9 +50,8 @@ const VARIANT_INT64: i32 = 2;
 const VARIANT_SIZE: i32 = 5;
 const VARIANT_RATE: i32 = 7;
 
-// Encoder enums (components/VideoEncoderVCE.h, VideoEncoderHEVC.h, VideoEncoderAV1.h). Peak
-// constrained VBR is 2 in all three; an IDR / key frame comes out as output type 0.
-const RATE_CONTROL_PEAK_CONSTRAINED_VBR: i64 = 2;
+// Encoder enums (components/VideoEncoderVCE.h, VideoEncoderHEVC.h, VideoEncoderAV1.h). An IDR /
+// key frame comes out as output type 0.
 const OUTPUT_TYPE_KEY: i64 = 0;
 const COLOR_PROFILE_709: i64 = 1;
 /// AMF_COLOR_PRIMARIES_BT709 and AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709 (ColorSpace.h).
@@ -61,8 +60,8 @@ const BT709: i64 = 1;
 const HEADERS_ON_KEYFRAMES: i64 = 2;
 
 /// What differs between AMF's H.264, HEVC and AV1 encoders: the component, the prefix of most
-/// property names, the names that differ beyond it, and the values of the usage, profile and
-/// speed preset enums.
+/// property names, the names that differ beyond it, and the values of the usage, profile,
+/// speed preset and rate control enums.
 struct Props {
     component: &'static str,
     prefix: &'static str,
@@ -71,6 +70,9 @@ struct Props {
     low_latency: i64,
     profile: i64,
     speed: i64,
+    /// Latency-constrained VBR. Peak-constrained VBR started a busy screen after a still one
+    /// at a low QP and took 5-15 s to come down: clips ran at 50 Mbps against a 15 Mbps target.
+    latency_vbr: i64,
 }
 
 fn props(codec: Codec) -> Props {
@@ -91,6 +93,7 @@ fn props(codec: Codec) -> Props {
             low_latency: 2,
             profile: 100, // High
             speed: 1,
+            latency_vbr: 3,
         },
         Codec::Hevc => Props {
             component: "AMFVideoEncoderHW_HEVC",
@@ -100,6 +103,7 @@ fn props(codec: Codec) -> Props {
             low_latency: 2,
             profile: 1, // Main
             speed: 10,
+            latency_vbr: 1,
         },
         Codec::Av1 => Props {
             component: "AMFVideoEncoderHW_AV1",
@@ -116,6 +120,7 @@ fn props(codec: Codec) -> Props {
             low_latency: 1,
             profile: 1, // Main
             speed: 100,
+            latency_vbr: 1,
         },
     }
 }
@@ -472,10 +477,7 @@ impl AmfEnc {
             Variant::pair(VARIANT_SIZE, self.width, self.height),
         )?;
         set("FrameRate", Variant::pair(VARIANT_RATE, fps, 1))?;
-        set(
-            "RateControlMethod",
-            Variant::int(RATE_CONTROL_PEAK_CONSTRAINED_VBR),
-        )?;
+        set("RateControlMethod", Variant::int(p.latency_vbr))?;
         set("TargetBitrate", Variant::int(bitrate as i64))?;
         set("PeakBitrate", Variant::int(bitrate as i64 / 3 * 4))?;
         // A keyframe every second, no B-frames, and parameter sets on every keyframe: precise
@@ -862,5 +864,70 @@ mod tests {
             "{} encoders finished, {frame} frames",
             finisher.join().unwrap()
         );
+    }
+
+    /// A busy screen right after 40 s of a still one stays near the target bitrate from its
+    /// first second. Needs an AMD GPU (about 2 minutes):
+    /// `cargo test --release bitrate_after_still -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bitrate_after_still_screen_stays_near_target() {
+        let gpu = Gpu::new("AMD Radeon(TM) Graphics").unwrap();
+        let supported = codecs(&gpu).unwrap();
+        for codec in Codec::ALL
+            .into_iter()
+            .zip(supported)
+            .filter_map(|(c, ok)| ok.then_some(c))
+        {
+            bitrate_after_still(&gpu, codec);
+        }
+    }
+
+    fn bitrate_after_still(gpu: &Gpu, codec: Codec) {
+        let (w, h) = (1920usize, 1080usize);
+        let src = nv12_texture(gpu, w as u32, h as u32).unwrap();
+        let mut enc = AmfEnc::new(gpu, codec, w as u32, h as u32, 60, 15_000_000).unwrap();
+        let mut pixels = vec![128u8; w * h * 3 / 2];
+        let upload = |pixels: &[u8]| unsafe {
+            gpu.ctx
+                .UpdateSubresource(&src, 0, None, pixels.as_ptr().cast(), w as u32, 0);
+        };
+        let mut packets = Vec::new();
+        let mut time = 0;
+        // A still screen: one frame a second, in real time.
+        upload(&pixels);
+        for _ in 0..40 {
+            packets.extend(enc.encode(gpu, &src, time).unwrap());
+            time += 10_000_000;
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        // Then 10 s of flat 16x16 blocks of random brightness, new every frame.
+        let start = time;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut blocks = vec![0u8; (w / 16) * (h / 16 + 1)];
+        for _ in 0..10 * 60 {
+            for b in blocks.iter_mut() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *b = seed as u8;
+            }
+            for (i, p) in pixels[..w * h].iter_mut().enumerate() {
+                *p = blocks[(i / w / 16) * (w / 16) + (i % w) / 16];
+            }
+            upload(&pixels);
+            packets.extend(enc.encode(gpu, &src, time).unwrap());
+            time += 166_666;
+            std::thread::sleep(Duration::from_micros(16_666));
+        }
+        packets.extend(enc.drain().unwrap());
+        let mut per_second = [0usize; 10];
+        for p in packets.iter().filter(|p| p.time >= start) {
+            per_second[((p.time - start) / 10_000_000).min(9) as usize] += p.data.len();
+        }
+        let mbps: Vec<f64> = per_second.iter().map(|&b| b as f64 * 8.0 / 1e6).collect();
+        eprintln!("{codec:?} Mbps per second: {mbps:.1?}");
+        // The peak is a third over the 15 Mbps target.
+        assert!(mbps.iter().all(|&m| m < 20.0), "{codec:?}: {mbps:.1?}");
     }
 }
