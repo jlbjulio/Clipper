@@ -2,9 +2,9 @@
 
 # Clipper
 
-Clipper keeps the last 30 seconds of your game and its sound, and saves them as an MP4 when you press **Alt+G**. **Alt+F1** takes a screenshot. It sits next to the clock and stays out of your way: about 40 to 50 MB of memory in Task Manager and under 1% CPU while it records.
+Clipper keeps the last 30 seconds of your game and its sound, and saves them as an MP4 when you press **Alt+G**. **Alt+F1** takes a screenshot. It sits next to the clock and stays out of your way: about 30 MB of memory in Task Manager and under 1% CPU while it records.
 
-It is a small replacement for the Xbox Game Bar's "record what happened": one 4 MB program, no account, no overlay, no background services.
+It is a small replacement for the Xbox Game Bar's "record what happened": one 5 MB program, no account, no overlay, no background services.
 
 ## What you get
 
@@ -50,7 +50,7 @@ Change them in settings: click a shortcut and press the new keys. If another app
 
 <p align="center"><img src="docs/settings.png" alt="Clipper settings window" width="560">&nbsp;&nbsp;<img src="docs/menu.png" alt="Tray menu" width="312"></p>
 
-Clip length, frame rate (30 or 60 fps), quality or a custom bitrate, shortcuts, audio devices, games you added, desktop recording, which monitor to use when no window has focus, and where files go. Changes apply as soon as you save, without restarting. Settings run in a separate window process that exits when you close it.
+Clip length (with the disk space it takes), frame rate (30 or 60 fps), quality or a custom bitrate, video format, shortcuts, audio devices, game-only sound and separate tracks, games you added or want ignored, desktop recording, HDR conversion, which monitor to use when no window has focus, file names and folders, and update checks. Changes apply as soon as you save, without restarting.
 
 ## Where things go
 
@@ -67,7 +67,7 @@ Measured on a laptop with an AMD Radeon integrated GPU and an NVIDIA RTX 3050, r
 
 | | Measured |
 | --- | --- |
-| Memory (Task Manager) | 36 to 48 MB |
+| Memory (Task Manager) | 28 to 32 MB |
 | CPU | under 1% |
 | GPU video encoder, while the screen changes | about 15% of the integrated GPU's encoder |
 | GPU video encoder, on a still screen | nothing: a still screen produces no new frames |
